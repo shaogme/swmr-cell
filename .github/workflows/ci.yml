@@ -56,3 +56,19 @@ jobs:
           # Bound coordinated reader/writer models for predictable CI time.
           LOOM_MAX_PERMUTATIONS: "20000"
           SWMR_REQUIRE_ACCELERATED: ${{ matrix.name == 'std' && '1' || '' }}
+
+  miri:
+    name: Miri (reclamation and lifetimes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MIRIFLAGS: -Zmiri-strict-provenance
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      # Use portable barriers in the interpreter; OS acceleration runs natively.
+      - run: cargo miri test --locked --lib -- --exact tests::backend_tests::failed_collection_retains_retired_values_and_preserves_watermark
+      - run: cargo miri test --locked --lib -- --exact tests::backend_tests::retired_values_follow_reader_lifetime_at_writer_shutdown

@@ -202,10 +202,10 @@ let mut cell = SwmrCell::builder()
 
 ## 工作原理
 
-1.  **版本**：Cell 维护一个全局单调版本计数器。每次 `store` 都会增加版本。
-2.  **读取者**：每个 `LocalReader` 都有一个槽，用于发布它当前正在访问的版本（`active_version`）。
-3.  **回收**：当写入者更新值时，旧值连同其所属的版本号一起被加入垃圾队列。
-4.  **收集**：写入者扫描所有活跃的读取者槽。它计算当前对任何读取者可见的最小版本。任何严格早于此最小版本的垃圾都可以安全回收。
+1. **版本**：Cell 维护一个全局单调版本计数器。每次 `store` 都会增加版本。
+2. **读取者**：每个 `LocalReader` 都有一个槽，用于发布它当前正在访问的版本（`active_version`）。
+3. **回收**：当写入者更新值时，旧值连同其所属的版本号一起被加入垃圾队列。
+4. **收集**：写入者扫描所有活跃的读取者槽。它计算当前对任何读取者可见的最小版本。任何严格早于此最小版本的垃圾都可以安全回收。
 
 ## 安全性
 
@@ -221,7 +221,7 @@ let mut cell = SwmrCell::builder()
 
 本项目采用以下任一许可证授权：
 
- * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
- * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
 
 由你选择。

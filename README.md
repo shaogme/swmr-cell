@@ -203,10 +203,10 @@ let mut cell = SwmrCell::builder()
 
 ## How It Works
 
-1.  **Versions**: The cell maintains a global monotonic version counter. Each `store` increments the version.
-2.  **Readers**: Each `LocalReader` has a slot where it publishes the version it is currently accessing (`active_version`).
-3.  **Reclamation**: When the writer updates the value, the old value is added to a garbage queue with the version it belonged to.
-4.  **Collection**: After a successful heavy barrier, the writer scans all active reader slots. It calculates the minimum version currently visible to any reader. Any garbage from versions strictly older than this minimum is safe to reclaim.
+1. **Versions**: The cell maintains a global monotonic version counter. Each `store` increments the version.
+2. **Readers**: Each `LocalReader` has a slot where it publishes the version it is currently accessing (`active_version`).
+3. **Reclamation**: When the writer updates the value, the old value is added to a garbage queue with the version it belonged to.
+4. **Collection**: After a successful heavy barrier, the writer scans all active reader slots. It calculates the minimum version currently visible to any reader. Any garbage from versions strictly older than this minimum is safe to reclaim.
 
 ## Safety
 
@@ -222,7 +222,7 @@ Run `cargo test --locked` for native tests and `LOOM_MAX_PERMUTATIONS=20000 carg
 
 This project is licensed under either of
 
- * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
- * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
 
 at your option.
