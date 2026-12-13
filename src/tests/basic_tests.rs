@@ -367,6 +367,33 @@ fn test_pin_guard_version() {
     assert_eq!(guard.version(), 1);
 }
 
+#[test]
+fn test_pin_version_across_modes() {
+    fn check<const RP: bool>(mut cell: SwmrCell<u64, RP>) {
+        let local = cell.local_reader();
+
+        cell.store(1);
+        let outer = local.pin();
+        assert_eq!(outer.version(), 1);
+
+        cell.store(2);
+        let nested = local.pin();
+        assert_eq!(nested.version(), outer.version());
+
+        drop(outer);
+        assert!(local.is_pinned());
+        drop(nested);
+        assert!(!local.is_pinned());
+
+        let fresh = local.pin();
+        assert_eq!(fresh.version(), 2);
+        assert_eq!(*fresh, 2);
+    }
+
+    check(SwmrCell::new(0));
+    check(SwmrCell::builder().read_preferred().build(0));
+}
+
 /// Test 26: PinGuard::as_ref()
 #[test]
 fn test_pin_guard_as_ref() {

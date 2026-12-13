@@ -651,7 +651,7 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
 
         // First pin: need to acquire a version and validate it.
         // 首次 pin：需要获取版本并验证。
-        loop {
+        let version = loop {
             let current_version = self.shared.global_version.load(Ordering::Acquire);
 
             self.slot
@@ -666,7 +666,7 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
             let min_active = self.shared.min_active_version.load(Ordering::Acquire);
 
             if current_version >= min_active {
-                break;
+                break current_version;
             }
 
             // Version was reclaimed between our read and store.
@@ -674,14 +674,13 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
             // 版本在我们读取和存储之间被回收了。
             // 用新版本重试。
             core::hint::spin_loop();
-        }
+        };
 
         self.pin_count.set(1);
 
         // Capture the pointer and version at pin time for snapshot semantics.
         // 在 pin 时捕获指针和版本以实现快照语义。
         let ptr = self.shared.ptr.load(Ordering::Acquire);
-        let version = self.slot.active_version.load(Ordering::Acquire);
 
         PinGuard {
             local: self,
