@@ -18,7 +18,7 @@ fn loom_concurrent_readers() {
 
         // Spawn 2 local threads
         for _ in 0..2 {
-            let local = cell.local();
+            let local = cell.local_reader();
 
             let handle = thread::spawn(move || {
                 let guard = local.pin();
@@ -41,7 +41,7 @@ fn loom_single_writer_multi_reader() {
         let mut cell = SwmrCell::new(1i32);
 
         // Spawn local thread
-        let local = cell.local();
+        let local = cell.local_reader();
         let reader_handle = thread::spawn(move || {
             let guard = local.pin();
             let value = *guard;
@@ -62,7 +62,7 @@ fn loom_single_writer_multi_reader() {
 fn loom_nested_loads() {
     loom::model(|| {
         let cell = SwmrCell::new(100i32);
-        let local = cell.local();
+        let local = cell.local_reader();
 
         let handle = thread::spawn(move || {
             // Nested loading
@@ -91,12 +91,12 @@ fn loom_gc_safety() {
     loom::model(|| {
         let mut cell = SwmrCell::new(1i32);
 
-        let local = cell.local();
+        let local = cell.local_reader();
 
         let reader_handle = thread::spawn(move || {
             let guard = local.pin();
             let value = *guard;
-            assert!(value >= 1 && value <= 3);
+            assert!((1..=3).contains(&value));
 
             // Simulate some work while holding the pin
             thread::yield_now();
@@ -121,7 +121,7 @@ fn loom_gc_safety() {
 fn loom_multiple_stores() {
     loom::model(|| {
         let mut cell = SwmrCell::new(1i32);
-        let local = cell.local();
+        let local = cell.local_reader();
 
         // Multiple stores
         cell.store(2i32);
@@ -141,7 +141,7 @@ fn loom_epoch_advancement() {
     loom::model(|| {
         let mut cell = SwmrCell::new(0i32);
 
-        let local = cell.local();
+        let local = cell.local_reader();
 
         let reader_handle = thread::spawn(move || {
             // Load and drop multiple times
@@ -165,7 +165,7 @@ fn loom_epoch_advancement() {
 fn loom_store_load_consistency() {
     loom::model(|| {
         let mut cell = SwmrCell::new(1i32);
-        let local = cell.local();
+        let local = cell.local_reader();
 
         // Store a value
         cell.store(42i32);
@@ -182,12 +182,12 @@ fn loom_sequential_writer_ops() {
     loom::model(|| {
         let mut cell = SwmrCell::new(1i32);
 
-        let local = cell.local();
+        let local = cell.local_reader();
 
         let reader_thread = thread::spawn(move || {
             let guard = local.pin();
             let val = *guard;
-            assert!(val >= 1 && val <= 3);
+            assert!((1..=3).contains(&val));
         });
 
         // Sequential stores
@@ -207,8 +207,8 @@ fn loom_multiple_swmr_cells() {
         let mut w1 = SwmrCell::new(10i32);
         let mut w2 = SwmrCell::new(20i32);
 
-        let r1 = w1.local();
-        let r2 = w2.local();
+        let r1 = w1.local_reader();
+        let r2 = w2.local_reader();
 
         let local = thread::spawn(move || {
             let g1 = r1.pin();
@@ -238,7 +238,7 @@ fn loom_fast_load_drop_cycles() {
     loom::model(|| {
         let mut cell = SwmrCell::new(0i32);
 
-        let local = cell.local();
+        let local = cell.local_reader();
 
         let reader_thread = thread::spawn(move || {
             // Rapid load/drop cycles
@@ -263,7 +263,7 @@ fn loom_fast_load_drop_cycles() {
 fn loom_gc_with_no_active_readers() {
     loom::model(|| {
         let mut cell = SwmrCell::new(1i32);
-        let local = cell.local();
+        let local = cell.local_reader();
 
         // Store multiple values without any active readers (local exists but no guards)
         cell.store(2i32);
@@ -285,7 +285,7 @@ fn loom_reader_drop() {
     loom::model(|| {
         let mut cell = SwmrCell::new(1i32);
 
-        let local = cell.local();
+        let local = cell.local_reader();
 
         let reader_thread = thread::spawn(move || {
             {
@@ -315,7 +315,7 @@ fn loom_reader_across_epochs() {
     builder.check(|| {
         let mut cell = SwmrCell::new(1i32);
 
-        let local = cell.local();
+        let local = cell.local_reader();
 
         let reader_thread = thread::spawn(move || {
             let guard = local.pin();
@@ -357,7 +357,7 @@ fn loom_three_readers_one_writer() {
 
         // Spawn 3 local threads
         for _ in 0..3 {
-            let r = cell.local();
+            let r = cell.local_reader();
             let handle = thread::spawn(move || {
                 let guard = r.pin();
                 assert!(*guard <= 5);
@@ -386,7 +386,7 @@ fn loom_interleaved_load_drop() {
         let mut handles = vec![];
 
         for _ in 0..2 {
-            let r = cell.local();
+            let r = cell.local_reader();
             let handle = thread::spawn(move || {
                 // First load
                 {
@@ -420,7 +420,7 @@ fn loom_store_collect_read_race() {
     loom::model(|| {
         let mut cell = SwmrCell::new(1i32);
 
-        let local = cell.local();
+        let local = cell.local_reader();
         let reader_thread = thread::spawn(move || {
             let guard = local.pin();
             let val = *guard;
@@ -442,7 +442,7 @@ fn loom_builder_custom_threshold() {
         let mut cell = SwmrCell::builder()
             .auto_reclaim_threshold(Some(2))
             .build(1i32);
-        let local = cell.local();
+        let local = cell.local_reader();
 
         // Store should not trigger auto-collection at threshold 2 (if start is 0 garbage)
         // Initial garbage count = 0.
@@ -461,7 +461,7 @@ fn loom_builder_custom_threshold() {
 fn loom_builder_no_auto_reclaim() {
     loom::model(|| {
         let mut cell = SwmrCell::builder().auto_reclaim_threshold(None).build(1i32);
-        let local = cell.local();
+        let local = cell.local_reader();
 
         // Multiple stores without auto-collection
         cell.store(2i32);
@@ -485,7 +485,7 @@ fn loom_different_pin_lifetimes() {
         let mut cell = SwmrCell::new(1i32);
 
         // local 1: short-lived pin
-        let r1 = cell.local();
+        let r1 = cell.local_reader();
         let t1 = thread::spawn(move || {
             {
                 let _guard = r1.pin();
@@ -493,7 +493,7 @@ fn loom_different_pin_lifetimes() {
         });
 
         // local 2: long-lived pin
-        let r2 = cell.local();
+        let r2 = cell.local_reader();
         let t2 = thread::spawn(move || {
             let guard = r2.pin();
             let val = *guard;
@@ -519,7 +519,7 @@ fn loom_multiple_collections_no_stores() {
     builder.check(|| {
         let mut cell = SwmrCell::new(42i32);
 
-        let r = cell.local();
+        let r = cell.local_reader();
         let t = thread::spawn(move || {
             let guard = r.pin();
             assert_eq!(*guard, 42);
@@ -540,7 +540,7 @@ fn loom_alternating_store_collect() {
     loom::model(|| {
         let mut cell = SwmrCell::new(0i32);
 
-        let r = cell.local();
+        let r = cell.local_reader();
         let t = thread::spawn(move || {
             let guard = r.pin();
             let val = *guard;
@@ -563,7 +563,7 @@ fn loom_alternating_store_collect() {
 fn loom_multiple_guards_same_reader() {
     loom::model(|| {
         let cell = SwmrCell::new(77i32);
-        let local = cell.local();
+        let local = cell.local_reader();
 
         let handle = thread::spawn(move || {
             // Create multiple guards simultaneously
@@ -590,7 +590,7 @@ fn loom_reader_monotonic_observation() {
     builder.check(|| {
         let mut cell = SwmrCell::new(1i32);
 
-        let r = cell.local();
+        let r = cell.local_reader();
         let t = thread::spawn(move || {
             let guard1 = r.pin();
             let val1 = *guard1;
@@ -602,8 +602,8 @@ fn loom_reader_monotonic_observation() {
             let val2 = *guard2;
             drop(guard2);
 
-            assert!(val1 >= 1 && val1 <= 3);
-            assert!(val2 >= 1 && val2 <= 3);
+            assert!((1..=3).contains(&val1));
+            assert!((1..=3).contains(&val2));
         });
 
         // Monotonically increasing stores
@@ -622,7 +622,7 @@ fn loom_reader_holds_guard_during_updates() {
     loom::model(|| {
         let mut cell = SwmrCell::new(0i32);
 
-        let r = cell.local();
+        let r = cell.local_reader();
         let t = thread::spawn(move || {
             let guard = r.pin();
             let initial_value = *guard;
@@ -632,7 +632,7 @@ fn loom_reader_holds_guard_during_updates() {
 
             // The same reference should still be valid and consistent
             assert_eq!(*guard, initial_value);
-            assert!(initial_value >= 0 && initial_value <= 3);
+            assert!((0..=3).contains(&initial_value));
         });
 
         // Writer performs multiple updates
@@ -662,7 +662,7 @@ fn loom_use_after_free() {
     loom::model(|| {
         let mut cell = SwmrCell::new(new_data());
 
-        let r = cell.local();
+        let r = cell.local_reader();
         let t = thread::spawn(move || {
             let guard = r.pin();
             assert!(!guard.dropped);

@@ -6,7 +6,6 @@ authors = ["Shao G. <shaogme@gmail.com>"]
 description = "A thread-safe single-writer multi-reader cell with wait-free reads and version-based garbage collection"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shaogme/swmr-cell"
-homepage = "https://github.com/shaogme/swmr-cell"
 documentation = "https://docs.rs/swmr-cell"
 keywords = ["swmr", "wait-free", "rcu", "concurrency", "lock-free"]
 categories = ["concurrency", "data-structures", "memory-management"]
@@ -20,4 +19,5 @@ swmr-barrier = "0.1.4"
 [features]
 default = ["std"]
 std = []
+spin = ["dep:spin"]
 loom = ["dep:loom", "swmr-barrier/loom"]
