@@ -6,20 +6,9 @@
 
 [中文文档](./README_CN.md)
 
-`swmr-cell` provides a thread-safe `SwmrCell` that supports **concurrent wait-free reads** and **lock-free writes** (amortized) using version-based garbage collection. It is designed for high-performance scenarios where a single writer updates data frequently while multiple readers access it concurrently.
+A versioned cell for one writer and multiple readers. After reader registration, `pin()` takes no lock, but its validation can retry during concurrent writes and collection. Reader registration and writer-side reclamation may take locks.
 
-## Features
-
-- **Single-Writer Multi-Reader (SWMR)**: Optimized for one writer thread and multiple concurrent reader threads.
-- **Wait-Free Reads**: Readers obtain data snapshots without locking, blocking, or interfering with the writer.
-- **Version-Based Garbage Collection**: Old data is automatically reclaimed when no readers are observing it, using a mechanism similar to RCU (Read-Copy-Update) or Epoch-based GC.
-- **Snapshot Semantics**: A reader holds a consistent view of the data as long as the `PinGuard` is alive.
-- **Minimal Synchronization**: 
-  - Readers use atomic operations to register their active version.
-  - The writer uses a mutex only for managing reader registration and scanning reader states during collection.
-- **Configurable GC**: Supports automatic or manual garbage collection with tunable thresholds.
-- **no_std Support**: Compatible with `no_std` environments using `alloc` and `spin`.
-- **Type-Safe**: Full Rust ownership and lifetime safety.
+Each guard borrows a snapshot until it is dropped. The writer retires old values and reclaims them once no active reader can still observe them. A reader or reader factory can outlive the writer; any remaining retired values are then retained until the last shared handle is dropped.
 
 ## Usage
 
@@ -27,20 +16,38 @@ Add `swmr-cell` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-swmr-cell = "0.3"
+swmr-cell = "0.4"
 ```
 
-### Read-Preferred Mode
+### Select a barrier backend
 
-By default, `swmr-cell` is optimized for **write-heavy** or balanced workloads. You can enable **read-preferred** mode via the builder, which uses specialized heavy/light memory barriers (via `swmr-barrier`). This makes readers wait-free in instruction cycles by shifting synchronization cost to the writer.
+`SwmrCell<T, B = Portable>` uses the same concrete backend for the writer, reader factories, readers, and guards. `SwmrCell::new(value)` uses `Portable`, which needs no OS support and retains the infallible `store`, `update`, and `collect` methods.
+
+For a read-heavy workload, probe for an accelerated backend before sharing the cell:
 
 ```rust
-use swmr_cell::SwmrCell;
+use swmr_cell::{Accelerated, BarrierError, SwmrCell};
 
-let mut cell = SwmrCell::builder()
-    .read_preferred() // Optimize for read performance
-    .build(42);
+fn run() -> Result<(), BarrierError> {
+    let backend = Accelerated::try_init()?;
+    let mut cell = SwmrCell::builder()
+        .with_backend(backend)
+        .auto_reclaim_threshold(Some(128))
+        .build(42);
+    let reader = cell.local_reader();
+    assert_eq!(*reader.pin(), 42);
+
+    cell.try_store(43)?;
+    cell.try_collect()?;
+    Ok(())
+}
 ```
+
+`SwmrCell::try_new_accelerated(value)` is the short form with default settings. If you want automatic fallback without consuming the initial value on a failed probe, match on `Accelerated::try_init()` first: call a generic startup function with the returned backend on success and with `Portable` on failure. Keep the concrete reader type inside the worker or batch so that `pin()` does not dispatch on the backend. An enum facade used for individual reads still needs to dispatch on each call.
+
+**Writer errors:** `try_collect()` does not reclaim any values or move the reclamation watermark if the heavy barrier fails. If automatic collection fails during `try_store()` or `try_update()`, the write has already committed. Retry collection, not the write. The backend does not change while readers exist.
+
+**Migrating from 0.3:** old `SwmrCell<T, false>` becomes `SwmrCell<T>` (or `SwmrCell<T, Portable>`). Replace `SwmrCell<T, true>` and `.read_preferred()` with `Accelerated` and explicit initialization. Public reader and guard types now take the same backend type. `Default` and `From<T>` construct only portable cells.
 
 ### no_std Support
 
@@ -48,7 +55,7 @@ To use `swmr-cell` in a `no_std` environment, disable the default features and e
 
 ```toml
 [dependencies]
-swmr-cell = { version = "0.3", default-features = false, features = ["spin"] }
+swmr-cell = { version = "0.4", default-features = false, features = ["spin"] }
 ```
 
 ### Basic Example
@@ -119,7 +126,7 @@ fn main() {
 
 ### Using `SwmrReaderFactory` for Shared Reader Creation
 
-If you need to distribute the ability to create readers to multiple threads (e.g., in a thread pool where threads are dynamic), you can use `SwmrReaderFactory`. Unlike `LocalReader`, `SwmrReaderFactory` is `Sync` and `Clone`.
+If you need to distribute the ability to create readers to multiple threads (e.g., in a thread pool where threads are dynamic), you can use `SwmrReaderFactory`. Unlike `LocalReader`, `SwmrReaderFactory` can be shared across threads when `T: Send + Sync`; it is also `Clone`.
 
 ```rust
 use swmr_cell::SwmrCell;
@@ -196,10 +203,10 @@ let mut cell = SwmrCell::builder()
 
 ## How It Works
 
-1.  **Versions**: The cell maintains a global monotonic version counter. Each `store` increments the version.
-2.  **Readers**: Each `LocalReader` has a slot where it publishes the version it is currently accessing (`active_version`).
-3.  **Reclamation**: When the writer updates the value, the old value is added to a garbage queue with the version it belonged to.
-4.  **Collection**: The writer scans all active reader slots. It calculates the minimum version currently visible to any reader. Any garbage from versions strictly older than this minimum is safe to reclaim.
+1. **Versions**: The cell maintains a global monotonic version counter. Each `store` increments the version.
+2. **Readers**: Each `LocalReader` has a slot where it publishes the version it is currently accessing (`active_version`).
+3. **Reclamation**: When the writer updates the value, the old value is added to a garbage queue with the version it belonged to.
+4. **Collection**: After a successful heavy barrier, the writer scans all active reader slots. It calculates the minimum version currently visible to any reader. Any garbage from versions strictly older than this minimum is safe to reclaim.
 
 ## Safety
 
@@ -207,11 +214,15 @@ let mut cell = SwmrCell::builder()
 - `PinGuard` is bound to the lifetime of the `LocalReader` and prevents the underlying data from being freed while held.
 - Accessing the data via `PinGuard` is safe because the writer guarantees that no version visible to an active reader will be deallocated.
 
+## Testing
+
+Run `cargo test --locked` for native tests and `LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests` for the same bounded model runs as CI. Loom exercises portable fences only. Set `SWMR_REQUIRE_ACCELERATED=1` on a supported machine to make a failed probe fail the native tests instead of skipping acceleration.
+
 ## License
 
 This project is licensed under either of
 
- * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
- * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
 
 at your option.

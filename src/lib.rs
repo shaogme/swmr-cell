@@ -1,7 +1,8 @@
 //! # SWMR Version-Based Single Object
 //!
 //! This crate provides a single-writer, multi-reader (SWMR) cell that supports
-//! concurrent wait-free reads and lock-free writes using version-based garbage collection.
+//! concurrent reads with no lock in the pin path and version-based garbage collection.
+//! Pin validation can retry; reader registration and writer-side collection can lock.
 //!
 //! ## Core Concepts
 //!
@@ -12,6 +13,7 @@
 //! ## Typical Usage
 //!
 //! ```rust
+//! # let demo = || {
 //! use swmr_cell::SwmrCell;
 //!
 //! // 1. Create a new SWMR cell with an initial value
@@ -35,24 +37,29 @@
 //!
 //! // 6. Manually collect garbage (optional, happens automatically too)
 //! cell.collect();
+//! # };
+//! # #[cfg(feature = "loom")] loom::model(demo);
+//! # #[cfg(not(feature = "loom"))] demo();
 //! ```
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(not(feature = "std"))]
 extern crate alloc;
 
-#[cfg(all(not(feature = "std"), test))]
+#[cfg(all(not(feature = "std"), any(test, feature = "loom")))]
 extern crate std;
 
 mod shim;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "loom")))]
 mod tests;
-use crate::shim::{
-    Arc, AtomicPtr, AtomicUsize, Box, Cell, Mutex, Ordering, Vec, VecDeque, heavy_barrier,
-    light_barrier,
+use crate::shim::{Arc, AtomicPtr, AtomicUsize, Box, Cell, Mutex, Ordering, Vec, VecDeque};
+use core::{
+    any::type_name, fmt, hint::spin_loop, marker::PhantomData, mem::replace, ops::Deref,
+    ptr::NonNull,
 };
-use core::{fmt, marker::PhantomData, ops::Deref};
+
+pub use swmr_barrier::{Accelerated, Backend, BarrierError, Portable};
 
 /// Default threshold for automatic garbage reclamation (count of retired nodes).
 /// 自动垃圾回收的默认阈值（已退休节点的数量）。
@@ -72,13 +79,13 @@ pub(crate) const INACTIVE_VERSION: usize = usize::MAX;
 ///
 /// `SwmrCell` 提供安全的并发访问，其中一个写入者可以更新值，
 /// 多个读者可以并发读取它。读者通过创建 `LocalReader` 并 pin 来访问值。
-pub struct SwmrCell<T: 'static, const RP: bool = false> {
-    shared: Arc<SharedState<T, RP>>,
+pub struct SwmrCell<T: 'static, B: Backend = Portable> {
+    shared: Arc<SharedState<T, B>>,
     garbage: GarbageSet<T>,
     auto_reclaim_threshold: Option<usize>,
 }
 
-impl<T: 'static> SwmrCell<T, false> {
+impl<T: 'static> SwmrCell<T, Portable> {
     /// Create a new SWMR cell with default settings and the given initial value.
     ///
     /// 使用默认设置和给定的初始值创建一个新的 SWMR 单元。
@@ -91,12 +98,45 @@ impl<T: 'static> SwmrCell<T, false> {
     ///
     /// 返回用于配置 SWMR 单元的构建器。
     #[inline]
-    pub fn builder() -> SwmrCellBuilder<T, false> {
+    pub fn builder() -> SwmrCellBuilder<T, Portable> {
         SwmrCellBuilder::default()
+    }
+
+    /// Publish a value and perform infallible portable automatic collection.
+    pub fn store(&mut self, data: T) {
+        self.try_store(data)
+            .expect("the portable barrier is infallible");
+    }
+
+    /// Update the value with the portable backend.
+    pub fn update<F: FnOnce(&T) -> T>(&mut self, f: F) {
+        self.try_update(f)
+            .expect("the portable barrier is infallible");
+    }
+
+    /// Manually collect unpinned values with the portable backend.
+    pub fn collect(&mut self) {
+        self.try_collect()
+            .expect("the portable barrier is infallible");
     }
 }
 
-impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
+impl<T: 'static> SwmrCell<T, Accelerated> {
+    /// Probe OS support before constructing an accelerated cell.
+    ///
+    /// To keep the input available for a fallback, call [`Accelerated::try_init`]
+    /// separately, then pass the initialized backend to [`Self::with_backend`].
+    pub fn try_new_accelerated(data: T) -> Result<Self, BarrierError> {
+        Ok(Self::with_backend(data, Accelerated::try_init()?))
+    }
+}
+
+impl<T: 'static, B: Backend> SwmrCell<T, B> {
+    /// Construct a cell with a concrete backend, shared by all its readers.
+    pub fn with_backend(data: T, backend: B) -> Self {
+        SwmrCell::builder().with_backend(backend).build(data)
+    }
+
     /// Create a new `LocalReader` for reading.
     ///
     /// Each thread should create its own `LocalReader` and reuse it.
@@ -106,20 +146,20 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
     /// 每个线程应该创建自己的 `LocalReader` 并重复使用。
     /// `LocalReader` 是 `!Sync` 的，不应在线程之间共享。
     #[inline]
-    pub fn local_reader(&self) -> LocalReader<T, RP> {
+    pub fn local_reader(&self) -> LocalReader<T, B> {
         LocalReader::new(self.shared.clone())
     }
 
     /// Create a new `SwmrReaderFactory` that can be shared across threads.
     ///
-    /// `SwmrReaderFactory` is `Sync` + `Clone` and acts as a factory for `LocalReader`s.
+    /// `SwmrReaderFactory` is cloneable and can cross threads when `T: Send + Sync`.
     /// This is useful for distributing reader creation capability to other threads.
     ///
     /// 创建一个新的 `SwmrReaderFactory`，可以在线程之间共享。
-    /// `SwmrReaderFactory` 是 `Sync` + `Clone` 的，充当 `LocalReader` 的工厂。
+    /// `SwmrReaderFactory` 可克隆，并可在 `T: Send + Sync` 时跨线程共享。
     /// 这对于将读者创建能力分发给其他线程很有用。
     #[inline]
-    pub fn reader_factory(&self) -> SwmrReaderFactory<T, RP> {
+    pub fn reader_factory(&self) -> SwmrReaderFactory<T, B> {
         SwmrReaderFactory {
             shared: self.shared.clone(),
         }
@@ -133,7 +173,19 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
     /// 存储新值，使其对读者可见。
     /// 旧值已退休，将被垃圾回收。
     /// 此操作会增加全局版本。
-    pub fn store(&mut self, data: T) {
+    ///
+    /// If automatic collection fails, the new value has already been published
+    /// and the version advanced. Retired values are retained. Retry collection
+    /// with [`Self::try_collect`], not by repeating the write.
+    pub fn try_store(&mut self, data: T) -> Result<(), BarrierError> {
+        self.store_then(data, Self::try_collect)
+    }
+
+    fn store_then(
+        &mut self,
+        data: T,
+        collect: impl FnOnce(&mut Self) -> Result<(), BarrierError>,
+    ) -> Result<(), BarrierError> {
         let new_ptr = Box::into_raw(Box::new(data));
         let old_ptr = self.shared.ptr.swap(new_ptr, Ordering::Release);
 
@@ -143,19 +195,19 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
         // 旧值属于前一个版本（此次增加之前的那个）。
         let old_version = self.shared.global_version.fetch_add(1, Ordering::AcqRel);
 
-        if !old_ptr.is_null() {
-            // Safe because we just swapped it out and we own the writer
-            unsafe {
-                self.garbage.add(Box::from_raw(old_ptr), old_version);
-            }
+        if let Some(ptr) = NonNull::new(old_ptr) {
+            // The writer owns the retired allocation. Existing pins can still
+            // borrow it, so keep it as a raw pointer until reclamation.
+            self.garbage.add(Retired(ptr), old_version);
         }
 
         // Auto-reclaim
         if let Some(threshold) = self.auto_reclaim_threshold
             && self.garbage.len() > threshold
         {
-            self.collect();
+            collect(self)?;
         }
+        Ok(())
     }
 
     /// Get a reference to the previously stored value, if any.
@@ -181,6 +233,7 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
     /// # Example
     ///
     /// ```rust
+    /// # let demo = || {
     /// use swmr_cell::SwmrCell;
     ///
     /// let mut cell = SwmrCell::new(1);
@@ -191,6 +244,9 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
     ///
     /// cell.store(3);
     /// assert_eq!(cell.previous(), Some(&2)); // Previous value is 2
+    /// # };
+    /// # #[cfg(feature = "loom")] loom::model(demo);
+    /// # #[cfg(not(feature = "loom"))] demo();
     /// ```
     #[inline]
     pub fn previous(&self) -> Option<&T> {
@@ -199,10 +255,10 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
 
     /// Get a reference to the current value (writer-only, no pinning required).
     ///
-    /// This is only accessible from the writer thread since `SwmrCell` is `!Sync`.
+    /// This borrows the writer handle, preventing mutation for the life of the reference.
     ///
     /// 获取当前值的引用（仅写者可用，无需 pin）。
-    /// 这只能从写者线程访问，因为 `SwmrCell` 是 `!Sync` 的。
+    /// 此操作借用写者句柄，在引用存活期间不能修改该值。
     #[inline]
     pub fn get(&self) -> &T {
         // Safety: We own the writer, and the current pointer is always valid.
@@ -213,26 +269,27 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
     /// Update the value using a closure.
     ///
     /// The closure receives the current value and should return the new value.
-    /// This is equivalent to `cell.store(f(cell.get().clone()))` but more ergonomic.
+    /// Errors follow [`Self::try_store`]: the update is visible even if
+    /// automatic collection fails.
     ///
     /// 使用闭包更新值。
     /// 闭包接收当前值并应返回新值。
-    /// 这相当于 `cell.store(f(cell.get().clone()))` 但更符合人体工程学。
+    /// 如果自动回收失败，更新仍然可见。
     #[inline]
-    pub fn update<F>(&mut self, f: F)
+    pub fn try_update<F>(&mut self, f: F) -> Result<(), BarrierError>
     where
         F: FnOnce(&T) -> T,
     {
         let new_value = f(self.get());
-        self.store(new_value);
+        self.try_store(new_value)
     }
 
     /// Get the current global version.
     ///
-    /// The version is incremented each time `store()` or `replace()` is called.
+    /// The version is incremented each time `try_store()` (or `store()` on the portable backend) is called.
     ///
     /// 获取当前全局版本。
-    /// 每次调用 `store()` 或 `replace()` 时版本会增加。
+    /// 每次写入时版本会增加。
     #[inline]
     pub fn version(&self) -> usize {
         self.shared.global_version.load(Ordering::Acquire)
@@ -246,9 +303,19 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
         self.garbage.len()
     }
 
-    /// Manually trigger garbage collection.
-    /// 手动触发垃圾回收。
-    pub fn collect(&mut self) {
+    /// Manually try to reclaim retired values.
+    ///
+    /// On barrier failure, no reader slots are removed, the reclamation
+    /// threshold is unchanged, and no retired value is freed.
+    /// 屏障失败时，不更新回收阈值或释放退休值。
+    pub fn try_collect(&mut self) -> Result<(), BarrierError> {
+        self.collect_with(B::try_heavy)
+    }
+
+    fn collect_with(
+        &mut self,
+        heavy: impl FnOnce(&B) -> Result<(), BarrierError>,
+    ) -> Result<(), BarrierError> {
         // In this design, we don't necessarily advance the version just for collection.
         // But we need to find min_active_version.
 
@@ -268,7 +335,7 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
 
         // Force memory visibility of any preceding stores and serialize reader streams.
         // This ensures we see any active readers that have completed their light_barrier.
-        heavy_barrier::<RP>();
+        heavy(&self.shared.barrier)?;
 
         let mut shared_readers = self.shared.readers.lock();
 
@@ -292,35 +359,56 @@ impl<T: 'static, const RP: bool> SwmrCell<T, RP> {
             .store(reclaim_threshold, Ordering::Release);
 
         self.garbage.collect(reclaim_threshold, current_version);
+        Ok(())
     }
 }
 
-/// A handle for creating `LocalReader`s that can be shared across threads.
+impl<T: 'static, B: Backend> Drop for SwmrCell<T, B> {
+    fn drop(&mut self) {
+        if self.garbage.len() != 0 {
+            // A reader may outlive the writer and still hold a retired value.
+            // Defer all remaining reclamation until the last shared owner drops.
+            *self.shared.retired_at_shutdown.lock() = replace(&mut self.garbage, GarbageSet::new());
+        }
+    }
+}
+
+/// A handle for creating `LocalReader`s. It is shareable when `T: Send + Sync`.
+///
+/// A factory for a thread-local payload such as `Cell` cannot cross threads:
+///
+/// ```compile_fail
+/// use core::cell::Cell;
+/// use swmr_cell::SwmrReaderFactory;
+///
+/// fn require_send<T: Send>() {}
+/// require_send::<SwmrReaderFactory<Cell<u32>>>();
+/// ```
 ///
 /// Unlike `LocalReader`, which is `!Sync` and bound to a single thread,
-/// `SwmrReaderFactory` is `Sync` and `Clone`. It holds a reference to the shared state
+/// `SwmrReaderFactory` is `Clone`, and is `Sync` when `T: Send + Sync`. It holds a reference to the shared state
 /// but does not register a reader slot until `local_reader()` is called.
 ///
 /// 可以跨线程共享的用于创建 `LocalReader` 的句柄。
 ///
 /// 与 `!Sync` 且绑定到单个线程的 `LocalReader` 不同，
-/// `SwmrReaderFactory` 是 `Sync` 和 `Clone` 的。它持有对共享状态的引用，
+/// `SwmrReaderFactory` 可克隆，在 `T: Send + Sync` 时实现 `Sync`。它持有共享状态的引用，
 /// 但直到调用 `local_reader()` 时才注册读者槽。
-pub struct SwmrReaderFactory<T: 'static, const RP: bool = false> {
-    shared: Arc<SharedState<T, RP>>,
+pub struct SwmrReaderFactory<T: 'static, B: Backend = Portable> {
+    shared: Arc<SharedState<T, B>>,
 }
 
-impl<T: 'static, const RP: bool> SwmrReaderFactory<T, RP> {
+impl<T: 'static, B: Backend> SwmrReaderFactory<T, B> {
     /// Create a new `LocalReader` for the current thread.
     ///
     /// 为当前线程创建一个新的 `LocalReader`。
     #[inline]
-    pub fn local_reader(&self) -> LocalReader<T, RP> {
+    pub fn local_reader(&self) -> LocalReader<T, B> {
         LocalReader::new(self.shared.clone())
     }
 }
 
-impl<T: 'static, const RP: bool> Clone for SwmrReaderFactory<T, RP> {
+impl<T: 'static, B: Backend> Clone for SwmrReaderFactory<T, B> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
@@ -329,10 +417,10 @@ impl<T: 'static, const RP: bool> Clone for SwmrReaderFactory<T, RP> {
     }
 }
 
-impl<T: 'static, const RP: bool> fmt::Debug for SwmrReaderFactory<T, RP> {
+impl<T: 'static, B: Backend> fmt::Debug for SwmrReaderFactory<T, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SwmrReaderFactory")
-            .field("read_preferred", &RP)
+            .field("backend", &type_name::<B>())
             .finish()
     }
 }
@@ -340,35 +428,48 @@ impl<T: 'static, const RP: bool> fmt::Debug for SwmrReaderFactory<T, RP> {
 /// A builder for configuring and creating a SWMR cell.
 ///
 /// 用于配置和创建 SWMR 单元的构建器。
-pub struct SwmrCellBuilder<T, const RP: bool = false> {
+pub struct SwmrCellBuilder<T, B: Backend = Portable> {
     auto_reclaim_threshold: Option<usize>,
+    barrier: B,
     marker: PhantomData<T>,
 }
 
-impl<T: 'static, const RP: bool> SwmrCellBuilder<T, RP> {
+impl<T: 'static, B: Backend> SwmrCellBuilder<T, B> {
     /// Sets the threshold for automatic garbage reclamation.
     ///
     /// When the number of retired objects exceeds this threshold,
-    /// garbage collection is triggered automatically during `store`.
+    /// garbage collection is triggered automatically during a write.
     ///
     /// Set to `None` to disable automatic reclamation.
-    /// Default is `Some(64)`.
+    /// Default is `Some(16)`.
     ///
     /// 设置自动垃圾回收的阈值。
     /// 当已退休对象的数量超过此阈值时，将在 `store` 期间自动触发垃圾回收。
     /// 设置为 `None` 以禁用自动回收。
-    /// 默认为 `Some(64)`。
+    /// 默认为 `Some(16)`。
     #[inline]
     pub fn auto_reclaim_threshold(mut self, threshold: Option<usize>) -> Self {
         self.auto_reclaim_threshold = threshold;
         self
     }
 
+    /// Change the backend before constructing the cell.
+    pub fn with_backend<C: Backend>(self, backend: C) -> SwmrCellBuilder<T, C> {
+        SwmrCellBuilder {
+            auto_reclaim_threshold: self.auto_reclaim_threshold,
+            barrier: backend,
+            marker: PhantomData,
+        }
+    }
+
     /// Creates a new SWMR cell with the configured settings and initial value.
     ///
     /// 使用配置的设置和初始值创建一个新的 SWMR 单元。
-    pub fn build(self, data: T) -> SwmrCell<T, RP> {
+    pub fn build(self, data: T) -> SwmrCell<T, B> {
         let shared = Arc::new(SharedState {
+            barrier: self.barrier,
+            retired_at_shutdown: Mutex::new(GarbageSet::new()),
+            ownership: PhantomData,
             global_version: AtomicUsize::new(0),
             min_active_version: AtomicUsize::new(0),
             ptr: AtomicPtr::new(Box::into_raw(Box::new(data))),
@@ -383,25 +484,30 @@ impl<T: 'static, const RP: bool> SwmrCellBuilder<T, RP> {
     }
 }
 
-impl<T: 'static, const RP: bool> Default for SwmrCellBuilder<T, RP> {
+impl<T: 'static> Default for SwmrCellBuilder<T, Portable> {
     fn default() -> Self {
         SwmrCellBuilder {
             auto_reclaim_threshold: Some(AUTO_RECLAIM_THRESHOLD),
+            barrier: Portable,
             marker: PhantomData,
         }
     }
 }
 
-impl<T: 'static> SwmrCellBuilder<T, false> {
-    /// Enable read-preferred mode.
-    ///
-    /// 启用读优先模式。
-    #[inline]
-    pub fn read_preferred(self) -> SwmrCellBuilder<T, true> {
-        SwmrCellBuilder {
-            auto_reclaim_threshold: self.auto_reclaim_threshold,
-            marker: PhantomData,
-        }
+// Owns one retired allocation without creating a unique Box while readers
+// can still borrow it. The allocation is rebuilt as a Box only on reclamation.
+struct Retired<T>(NonNull<T>);
+
+// SAFETY: ownership of the allocation may move between threads when T: Send.
+unsafe impl<T: Send> Send for Retired<T> {}
+// SAFETY: a shared reference to Retired only permits shared access to T.
+unsafe impl<T: Sync> Sync for Retired<T> {}
+
+impl<T> Drop for Retired<T> {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique owner and the protocol no longer lends
+        // the value to readers (or all readers are gone at shared-state drop).
+        unsafe { drop(Box::from_raw(self.0.as_ptr())) };
     }
 }
 
@@ -419,7 +525,7 @@ impl<T: 'static> SwmrCellBuilder<T, false> {
 struct GarbageSet<T> {
     /// Queue of garbage items, ordered by version.
     /// Each element is (version, node).
-    queue: VecDeque<(usize, Box<T>)>,
+    queue: VecDeque<(usize, Retired<T>)>,
 }
 
 impl<T> GarbageSet<T> {
@@ -442,14 +548,18 @@ impl<T> GarbageSet<T> {
     /// 获取最近退休对象（上一个值）的引用。
     #[inline]
     fn back(&self) -> Option<&T> {
-        self.queue.back().map(|(_, boxed)| boxed.as_ref())
+        // SAFETY: the queue owns the allocation and it cannot be removed
+        // while the writer is borrowed.
+        self.queue
+            .back()
+            .map(|(_, node)| unsafe { node.0.as_ref() })
     }
 
     /// Add a retired node to the set for the current version.
     ///
     /// 将已退休节点添加到当前版本的集合中。
     #[inline]
-    fn add(&mut self, node: Box<T>, current_version: usize) {
+    fn add(&mut self, node: Retired<T>, current_version: usize) {
         self.queue.push_back((current_version, node));
     }
 
@@ -494,7 +604,11 @@ pub(crate) struct ReaderSlot {
 /// version GC 域的全局共享状态。
 /// 包含全局版本、最小活跃版本、数据指针和读者槽列表。
 #[repr(align(64))]
-pub(crate) struct SharedState<T: 'static, const RP: bool = false> {
+pub(crate) struct SharedState<T: 'static, B: Backend = Portable> {
+    barrier: B,
+    retired_at_shutdown: Mutex<GarbageSet<T>>,
+    // The atomic pointer does not carry T's Send/Sync bounds.
+    ownership: PhantomData<T>,
     /// The global monotonic version counter.
     /// 全局单调版本计数器。
     pub(crate) global_version: AtomicUsize,
@@ -509,7 +623,7 @@ pub(crate) struct SharedState<T: 'static, const RP: bool = false> {
     pub(crate) readers: Mutex<Vec<Arc<ReaderSlot>>>,
 }
 
-impl<T: 'static, const RP: bool> Drop for SharedState<T, RP> {
+impl<T: 'static, B: Backend> Drop for SharedState<T, B> {
     fn drop(&mut self) {
         // Drop the current value held by ptr to avoid leaking it.
         // Drop ptr 持有的当前值，以避免泄漏。
@@ -540,14 +654,14 @@ impl<T: 'static, const RP: bool> Drop for SharedState<T, RP> {
 /// - 通过 `pin()` 将线程钉住到当前版本。
 /// - 获取保护对值访问的 `PinGuard`，可以解引用来读取值。
 ///   **线程安全性**：`LocalReader` 不是 `Sync` 的，必须仅由一个线程使用。
-pub struct LocalReader<T: 'static, const RP: bool = false> {
+pub struct LocalReader<T: 'static, B: Backend = Portable> {
     slot: Arc<ReaderSlot>,
-    shared: Arc<SharedState<T, RP>>,
+    shared: Arc<SharedState<T, B>>,
     pin_count: Cell<usize>,
 }
 
-impl<T: 'static, const RP: bool> LocalReader<T, RP> {
-    fn new(shared: Arc<SharedState<T, RP>>) -> Self {
+impl<T: 'static, B: Backend> LocalReader<T, B> {
+    fn new(shared: Arc<SharedState<T, B>>) -> Self {
         let slot = Arc::new(ReaderSlot {
             active_version: AtomicUsize::new(INACTIVE_VERSION),
         });
@@ -625,7 +739,7 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
     }
 
     #[inline]
-    pub fn pin(&self) -> PinGuard<'_, T, RP> {
+    pub fn pin(&self) -> PinGuard<'_, T, B> {
         let pin_count = self.pin_count.get();
 
         // Reentrant pin: the version is already protected by the outer pin.
@@ -659,7 +773,7 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
                 .store(current_version, Ordering::Release);
 
             // Light barrier coupled with Writer's Heavy barrier prevents Store-Load reordering.
-            light_barrier::<RP>();
+            self.shared.barrier.light();
 
             // Check if our version is still valid (not yet reclaimed).
             // 检查我们的版本是否仍然有效（尚未被回收）。
@@ -673,7 +787,7 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
             // Retry with a fresh version.
             // 版本在我们读取和存储之间被回收了。
             // 用新版本重试。
-            core::hint::spin_loop();
+            spin_loop();
         };
 
         self.pin_count.set(1);
@@ -691,14 +805,14 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
 
     /// Create a new `SwmrReaderFactory` from this `LocalReader`.
     ///
-    /// `SwmrReaderFactory` is `Sync` + `Clone` and acts as a factory for `LocalReader`s.
+    /// `SwmrReaderFactory` is cloneable and can cross threads when `T: Send + Sync`.
     /// This is equivalent to calling `swmr_cell.reader_factory()`, but using the `LocalReader`'s reference to the shared state.
     ///
     /// 从此 `LocalReader` 创建一个新的 `SwmrReaderFactory`。
-    /// `SwmrReaderFactory` 是 `Sync` + `Clone` 的，充当 `LocalReader` 的工厂。
+    /// `SwmrReaderFactory` 可克隆，并可在 `T: Send + Sync` 时跨线程共享。
     /// 这相当于调用 `swmr_cell.reader_factory()`，但使用 `LocalReader` 对共享状态的引用。
     #[inline]
-    pub fn reader_factory(&self) -> SwmrReaderFactory<T, RP> {
+    pub fn reader_factory(&self) -> SwmrReaderFactory<T, B> {
         SwmrReaderFactory {
             shared: self.shared.clone(),
         }
@@ -713,14 +827,14 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
     /// 这会消耗 `LocalReader` 并返回一个 `SwmrReaderFactory`，
     /// 该 `SwmrReaderFactory` 可以发送到另一个线程以创建新 `LocalReader`。
     #[inline]
-    pub fn into_swmr(self) -> SwmrReaderFactory<T, RP> {
+    pub fn into_swmr(self) -> SwmrReaderFactory<T, B> {
         SwmrReaderFactory {
             shared: self.shared.clone(),
         }
     }
 }
 
-impl<T: 'static, const RP: bool> Clone for LocalReader<T, RP> {
+impl<T: 'static, B: Backend> Clone for LocalReader<T, B> {
     #[inline]
     fn clone(&self) -> Self {
         Self::new(self.shared.clone())
@@ -756,8 +870,8 @@ impl<T: 'static, const RP: bool> Clone for LocalReader<T, RP> {
 /// **安全性**：`PinGuard` 是确保对值安全并发访问的机制。
 /// 读者在访问共享数据时必须始终持有有效的 `PinGuard`。
 #[must_use]
-pub struct PinGuard<'a, T: 'static, const RP: bool = false> {
-    local: &'a LocalReader<T, RP>,
+pub struct PinGuard<'a, T: 'static, B: Backend = Portable> {
+    local: &'a LocalReader<T, B>,
     /// The pointer captured at pin time for snapshot semantics.
     /// 在 pin 时捕获的指针，用于快照语义。
     ptr: *const T,
@@ -766,7 +880,7 @@ pub struct PinGuard<'a, T: 'static, const RP: bool = false> {
     version: usize,
 }
 
-impl<T: 'static, const RP: bool> PinGuard<'_, T, RP> {
+impl<T: 'static, B: Backend> PinGuard<'_, T, B> {
     /// Get the version that this guard is pinned to.
     ///
     /// 获取此守卫被 pin 到的版本。
@@ -776,7 +890,7 @@ impl<T: 'static, const RP: bool> PinGuard<'_, T, RP> {
     }
 }
 
-impl<'a, T, const RP: bool> Deref for PinGuard<'a, T, RP> {
+impl<'a, T, B: Backend> Deref for PinGuard<'a, T, B> {
     type Target = T;
 
     /// Dereference to access the pinned value.
@@ -800,7 +914,7 @@ impl<'a, T, const RP: bool> Deref for PinGuard<'a, T, RP> {
     }
 }
 
-impl<'a, T, const RP: bool> Clone for PinGuard<'a, T, RP> {
+impl<'a, T, B: Backend> Clone for PinGuard<'a, T, B> {
     /// Clone this guard to create a nested pin.
     ///
     /// Cloning increments the pin count, and the thread remains pinned until all cloned guards
@@ -830,7 +944,7 @@ impl<'a, T, const RP: bool> Clone for PinGuard<'a, T, RP> {
     }
 }
 
-impl<'a, T, const RP: bool> Drop for PinGuard<'a, T, RP> {
+impl<'a, T, B: Backend> Drop for PinGuard<'a, T, B> {
     #[inline]
     fn drop(&mut self) {
         let pin_count = self.local.pin_count.get();
@@ -852,7 +966,7 @@ impl<'a, T, const RP: bool> Drop for PinGuard<'a, T, RP> {
     }
 }
 
-impl<T: 'static, const RP: bool> AsRef<T> for PinGuard<'_, T, RP> {
+impl<T: 'static, B: Backend> AsRef<T> for PinGuard<'_, T, B> {
     #[inline]
     fn as_ref(&self) -> &T {
         self.deref()
@@ -864,7 +978,7 @@ impl<T: 'static, const RP: bool> AsRef<T> for PinGuard<'_, T, RP> {
 // 标准 trait 实现
 // ============================================================================
 
-impl<T: Default + 'static, const RP: bool> Default for SwmrCell<T, RP> {
+impl<T: Default + 'static> Default for SwmrCell<T, Portable> {
     /// Create a new SWMR cell with the default value.
     ///
     /// 使用默认值创建一个新的 SWMR 单元。
@@ -874,7 +988,7 @@ impl<T: Default + 'static, const RP: bool> Default for SwmrCell<T, RP> {
     }
 }
 
-impl<T: 'static, const RP: bool> From<T> for SwmrCell<T, RP> {
+impl<T: 'static> From<T> for SwmrCell<T, Portable> {
     /// Create a new SWMR cell from a value.
     ///
     /// 从一个值创建一个新的 SWMR 单元。
@@ -884,7 +998,7 @@ impl<T: 'static, const RP: bool> From<T> for SwmrCell<T, RP> {
     }
 }
 
-impl<T: fmt::Debug + 'static, const RP: bool> fmt::Debug for SwmrCell<T, RP> {
+impl<T: fmt::Debug + 'static, B: Backend> fmt::Debug for SwmrCell<T, B> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SwmrCell")
@@ -892,29 +1006,29 @@ impl<T: fmt::Debug + 'static, const RP: bool> fmt::Debug for SwmrCell<T, RP> {
             .field("version", &self.version())
             .field("garbage_count", &self.garbage_count())
             .field("reclaim_threshold", &self.auto_reclaim_threshold)
-            .field("is_read-preferred", &RP)
+            .field("backend", &type_name::<B>())
             .finish()
     }
 }
 
-impl<T: 'static, const RP: bool> fmt::Debug for LocalReader<T, RP> {
+impl<T: 'static, B: Backend> fmt::Debug for LocalReader<T, B> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalReader")
             .field("is_pinned", &self.is_pinned())
             .field("version", &self.version())
-            .field("is_read-preferred", &RP)
+            .field("backend", &type_name::<B>())
             .finish()
     }
 }
 
-impl<T: fmt::Debug + 'static, const RP: bool> fmt::Debug for PinGuard<'_, T, RP> {
+impl<T: fmt::Debug + 'static, B: Backend> fmt::Debug for PinGuard<'_, T, B> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinGuard")
             .field("value", &self.deref())
             .field("version", &self.version)
-            .field("is_read-preferred", &RP)
+            .field("backend", &type_name::<B>())
             .finish()
     }
 }

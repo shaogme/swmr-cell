@@ -6,20 +6,9 @@
 
 [English Documentation](./README.md)
 
-`swmr-cell` 提供了一个线程安全的 `SwmrCell`，支持**并发无等待（Wait-Free）读取**和**无锁（Lock-Free）写入**（分摊成本），并使用基于版本的垃圾回收机制。它专为单写入者频繁更新数据、同时多个读取者并发访问的高性能场景而设计。
+为单写者、多读者提供基于版本的单元。读者注册后，`pin()` 路径不加锁，但在并发写入和回收时可能重试；读者注册和写侧回收可能加锁。
 
-## 特性
-
-- **单写多读 (SWMR)**：针对单写入线程和多并发读取线程进行了优化。
-- **无等待读取**：读取者获取数据快照时无需加锁、阻塞，也不会干扰写入者。
-- **基于版本的垃圾回收**：使用类似于 RCU (Read-Copy-Update) 或基于纪元（Epoch）的机制，当没有读取者观测时自动回收旧数据版本。
-- **快照语义**：只要 `PinGuard` 存活，读取者就持有数据的一致视图。
-- **最小化同步**：
-  - 读取者使用原子操作注册其活跃版本。
-  - 写入者仅在管理读取者注册和在回收期间扫描读取者状态时使用互斥锁。
-- **可配置的 GC**：支持带有可调阈值的自动或手动垃圾回收。
-- **no_std 支持**：兼容 `no_std` 环境（依赖 `alloc`），需启用 `spin` 特性。
-- **类型安全**：完整的 Rust 所有权和生命周期安全保证。
+读守卫存活期间可以借用快照。写者先退休旧值，等所有活跃读者都不再能看到它们时再回收。读者或读者工厂可晚于写者销毁，此时剩余退休值等最后一个共享句柄销毁后释放。
 
 ## 使用方法
 
@@ -27,20 +16,38 @@
 
 ```toml
 [dependencies]
-swmr-cell = "0.3"
+swmr-cell = "0.4"
 ```
 
-### 读优先模式 (Read-Preferred Mode)
+### 选择屏障后端
 
-默认情况下，`swmr-cell` 针对 **写密集型** 或平衡工作负载进行了优化。你可以通过构建器启用 **读优先** 模式，它使用专用的轻/重内存屏障（通过 `swmr-barrier`）。这使得读取者在指令周期内实现无等待，将同步开销转移给写入者。
+`SwmrCell<T, B = Portable>` 的写者、读者工厂、读者和读守卫使用同一个具体后端类型。默认的 `SwmrCell::new(value)` 使用 `Portable`，不依赖系统探测，保留无返回错误的 `store`、`update` 和 `collect` 方法。
+
+读密集场景可先探测系统支持，再构造加速版：
 
 ```rust
-use swmr_cell::SwmrCell;
+use swmr_cell::{Accelerated, BarrierError, SwmrCell};
 
-let mut cell = SwmrCell::builder()
-    .read_preferred() // 开启读性能优化
-    .build(42);
+fn run() -> Result<(), BarrierError> {
+    let backend = Accelerated::try_init()?;
+    let mut cell = SwmrCell::builder()
+        .with_backend(backend)
+        .auto_reclaim_threshold(Some(128))
+        .build(42);
+    let reader = cell.local_reader();
+    assert_eq!(*reader.pin(), 42);
+
+    cell.try_store(43)?;
+    cell.try_collect()?;
+    Ok(())
+}
 ```
+
+默认配置也可通过 `SwmrCell::try_new_accelerated(value)` 构造。若需要自动回退且保留原始输入，先匹配 `Accelerated::try_init()` 的结果：成功时把已验证后端交给泛型启动函数，失败时传 `Portable`。把具体类型留在常驻线程或批处理内部，`pin()` 就不需要分派；如果在非泛型枚举外壳上单次查询，分派成本仍在。
+
+**写侧错误：** 若重屏障失败，`try_collect()` 不会推进回收阈值，也不释放退休值。若 `try_store()` 或 `try_update()` 的自动回收失败，写入已经生效，应重试回收而不是重复写入。读者存活期间不要切换后端。
+
+**从 0.3 迁移：** `SwmrCell<T, false>` 改为 `SwmrCell<T>` 或 `SwmrCell<T, Portable>`；`SwmrCell<T, true>` 和 `.read_preferred()` 改用显式初始化的 `Accelerated`。读者、工厂和守卫的类型参数也同样替换。`Default` 和 `From<T>` 只构造便携版。
 
 ### no_std 支持
 
@@ -48,7 +55,7 @@ let mut cell = SwmrCell::builder()
 
 ```toml
 [dependencies]
-swmr-cell = { version = "0.3", default-features = false, features = ["spin"] }
+swmr-cell = { version = "0.4", default-features = false, features = ["spin"] }
 ```
 
 ### 基本示例
@@ -119,7 +126,7 @@ fn main() {
 
 ### 使用 `SwmrReaderFactory` 共享读取者创建能力
 
-如果需要将创建读取者的能力分发给多个线程（例如，在线程动态变化的线程池中），可以使用 `SwmrReaderFactory`。与 `LocalReader` 不同，`SwmrReaderFactory` 是 `Sync` 和 `Clone` 的。
+如果需要将创建读取者的能力分发给多个线程（例如，在线程动态变化的线程池中），可以使用 `SwmrReaderFactory`。`SwmrReaderFactory` 可克隆；与 `LocalReader` 不同，它在 `T: Send + Sync` 时可以跨线程共享。
 
 ```rust
 use swmr_cell::SwmrCell;
@@ -195,10 +202,10 @@ let mut cell = SwmrCell::builder()
 
 ## 工作原理
 
-1.  **版本**：Cell 维护一个全局单调版本计数器。每次 `store` 都会增加版本。
-2.  **读取者**：每个 `LocalReader` 都有一个槽，用于发布它当前正在访问的版本（`active_version`）。
-3.  **回收**：当写入者更新值时，旧值连同其所属的版本号一起被加入垃圾队列。
-4.  **收集**：写入者扫描所有活跃的读取者槽。它计算当前对任何读取者可见的最小版本。任何严格早于此最小版本的垃圾都可以安全回收。
+1. **版本**：Cell 维护一个全局单调版本计数器。每次 `store` 都会增加版本。
+2. **读取者**：每个 `LocalReader` 都有一个槽，用于发布它当前正在访问的版本（`active_version`）。
+3. **回收**：当写入者更新值时，旧值连同其所属的版本号一起被加入垃圾队列。
+4. **收集**：写入者扫描所有活跃的读取者槽。它计算当前对任何读取者可见的最小版本。任何严格早于此最小版本的垃圾都可以安全回收。
 
 ## 安全性
 
@@ -206,11 +213,15 @@ let mut cell = SwmrCell::builder()
 - `PinGuard` 的生命周期绑定到 `LocalReader`，并防止底层数据在持有时被释放。
 - 通过 `PinGuard` 访问数据是安全的，因为写入者保证不会释放任何对活跃读取者可见的版本。
 
+## 测试
+
+使用 `cargo test --locked` 运行原生测试；使用 `LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests` 运行与 CI 相同的有界模型测试。Loom 只模拟便携后端的栅栏。在支持加速的系统上可设置 `SWMR_REQUIRE_ACCELERATED=1`，让探测失败直接导致原生测试失败，而不是跳过加速用例。
+
 ## 许可证
 
 本项目采用以下任一许可证授权：
 
- * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
- * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
 
 由你选择。

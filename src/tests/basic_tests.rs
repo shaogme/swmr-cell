@@ -1,13 +1,14 @@
 /// Basic tests module
 /// Tests core functionality correctness
-use crate::SwmrCell;
-use std::prelude::v1::*;
-use std::thread;
-use std::thread::JoinHandle;
-
-use std::format;
-use std::string::ToString;
-use std::vec;
+use crate::{Accelerated, Backend, SwmrCell};
+use std::{
+    env::var,
+    format, panic,
+    prelude::v1::*,
+    string::ToString,
+    thread::{self, JoinHandle},
+    vec,
+};
 
 /// Test 1: Create SwmrCell and basic usage
 #[test]
@@ -369,14 +370,14 @@ fn test_pin_guard_version() {
 
 #[test]
 fn test_pin_version_across_modes() {
-    fn check<const RP: bool>(mut cell: SwmrCell<u64, RP>) {
+    fn check<B: Backend>(mut cell: SwmrCell<u64, B>) {
         let local = cell.local_reader();
 
-        cell.store(1);
+        cell.try_store(1).unwrap();
         let outer = local.pin();
         assert_eq!(outer.version(), 1);
 
-        cell.store(2);
+        cell.try_store(2).unwrap();
         let nested = local.pin();
         assert_eq!(nested.version(), outer.version());
 
@@ -391,7 +392,13 @@ fn test_pin_version_across_modes() {
     }
 
     check(SwmrCell::new(0));
-    check(SwmrCell::builder().read_preferred().build(0));
+    match Accelerated::try_init() {
+        Ok(backend) => check(SwmrCell::builder().with_backend(backend).build(0)),
+        Err(error) if var("SWMR_REQUIRE_ACCELERATED").as_deref() == Ok("1") => {
+            panic!("acceleration required by the test environment: {error}");
+        }
+        Err(error) => std::eprintln!("skipping accelerated path: {error}"),
+    }
 }
 
 /// Test 26: PinGuard::as_ref()
