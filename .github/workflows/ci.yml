@@ -29,10 +29,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: i686-unknown-linux-gnu,thumbv7em-none-eabi
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --no-default-features --features spin --all-targets -- -D warnings
       - run: cargo clippy --features loom --test loom_tests -- -D warnings
+        env:
+          RUSTFLAGS: --cfg swmr_loom
+      - run: cargo check --locked --lib --target i686-unknown-linux-gnu
+      - run: cargo check --locked --lib --target thumbv7em-none-eabi --no-default-features --features spin
 
   test:
     name: Test (${{ matrix.name }})
@@ -45,6 +50,8 @@ jobs:
             args: --all-targets
           - name: no_std + spin
             args: --no-default-features --features spin --all-targets
+          - name: native all-features
+            args: --all-features
           - name: loom
             args: --release --features loom --test loom_tests
     steps:
@@ -53,9 +60,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked ${{ matrix.args }}
         env:
+          RUSTFLAGS: ${{ matrix.name == 'loom' && '--cfg swmr_loom' || '' }}
           # Bound coordinated reader/writer models for predictable CI time.
           LOOM_MAX_PERMUTATIONS: "20000"
           SWMR_REQUIRE_ACCELERATED: ${{ matrix.name == 'std' && '1' || '' }}
+
+      - run: cargo test --locked --doc --features loom
+        if: matrix.name == 'loom'
+        env:
+          RUSTFLAGS: --cfg swmr_loom
+          RUSTDOCFLAGS: --cfg swmr_loom
 
   miri:
     name: Miri (reclamation and lifetimes)
@@ -70,5 +84,7 @@ jobs:
           components: miri
       - run: cargo miri setup
       # Use portable barriers in the interpreter; OS acceleration runs natively.
-      - run: cargo miri test --locked --lib -- --exact tests::backend_tests::failed_collection_retains_retired_values_and_preserves_watermark
-      - run: cargo miri test --locked --lib -- --exact tests::backend_tests::retired_values_follow_reader_lifetime_at_writer_shutdown
+      - run: >-
+          cargo miri test --locked --lib --
+          reclaim_tests backend_tests::failed_collection backend_tests::retired_values
+          --skip default_slow_reader_scan_count_and_eager_reference

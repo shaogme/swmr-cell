@@ -1,15 +1,15 @@
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(feature = "loom", swmr_loom)))]
 pub use core::{
     cell::Cell,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
-#[cfg(feature = "loom")]
+#[cfg(all(feature = "loom", swmr_loom))]
 pub use loom::{
     cell::Cell,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(feature = "loom", swmr_loom)))]
 mod memory {
     #[cfg(feature = "std")]
     mod inner {
@@ -24,7 +24,7 @@ mod memory {
     pub use inner::*;
 }
 
-#[cfg(feature = "loom")]
+#[cfg(all(feature = "loom", swmr_loom))]
 mod memory {
     pub use loom::sync::Arc;
     pub use std::{boxed::Box, collections::VecDeque, vec::Vec};
@@ -33,7 +33,7 @@ mod memory {
 pub use memory::*;
 
 // Lock (Mutex) Abstraction
-#[cfg(feature = "loom")]
+#[cfg(all(feature = "loom", swmr_loom))]
 mod loom_mutex {
     use loom::sync::{Mutex as LoomMutex, MutexGuard};
 
@@ -52,10 +52,10 @@ mod loom_mutex {
     }
 }
 
-#[cfg(feature = "loom")]
+#[cfg(all(feature = "loom", swmr_loom))]
 pub use loom_mutex::Mutex;
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(feature = "loom", swmr_loom)))]
 mod locks {
     #[cfg(feature = "std")]
     mod std_mutex {
@@ -104,10 +104,14 @@ mod locks {
     pub use spin::Mutex;
 }
 
-#[cfg(not(feature = "loom"))]
+#[cfg(not(all(feature = "loom", swmr_loom)))]
 pub use locks::*;
 
 // Ensure a compile error in no_std environment without spin feature.
 // 确保在 no_std 且没有 spin 的情况下报错
-#[cfg(all(not(feature = "std"), not(feature = "spin"), not(feature = "loom")))]
+#[cfg(all(
+    not(feature = "std"),
+    not(feature = "spin"),
+    not(all(feature = "loom", swmr_loom))
+))]
 compile_error!("To use swmr-cell in no_std, you must enable the 'spin' feature or 'loom' feature.");

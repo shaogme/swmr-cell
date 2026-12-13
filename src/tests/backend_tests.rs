@@ -36,20 +36,20 @@ fn failed_collection_retains_retired_values_and_preserves_watermark() {
     let dropped_reader = cell.local_reader();
     drop(dropped_reader);
 
-    let watermark = cell.shared.min_active_version.load(Ordering::Relaxed);
-    let slots = cell.shared.readers.lock().len();
+    let watermark = cell.shared.reclaim_before.load(Ordering::Relaxed);
+    let slots = cell.shared.readers.lock().slots.len();
     let failure = BarrierError::HeavyBarrierFailed(1);
     assert_eq!(
-        cell.store_then(item(3), |cell| cell.collect_with(|_| Err(failure))),
+        cell.reserve_write().publish(item(3), |_| Err(failure)),
         Err(failure)
     );
     assert_eq!(cell.version(), 3);
     assert_eq!(cell.get().value, 3);
     assert_eq!(guard.value, 2);
     assert_eq!(cell.garbage_count(), 3);
-    assert_eq!(cell.shared.readers.lock().len(), slots);
+    assert_eq!(cell.shared.readers.lock().slots.len(), slots);
     assert_eq!(
-        cell.shared.min_active_version.load(Ordering::Relaxed),
+        cell.shared.reclaim_before.load(Ordering::Relaxed),
         watermark
     );
     assert_eq!(drops.load(Relaxed), 0);

@@ -7,8 +7,8 @@
 //! ## Core Concepts
 //!
 //! - **Single Object**: The `swmr_cell` library manages a single versioned object per `SwmrCell`.
-//! - **Version**: The version counter represents the state of the object. Each write increments the version.
-//! - **Pinning**: Readers pin the current version when they start reading, preventing the writer from reclaiming that version (and any older versions still visible to other readers) until they are done.
+//! - **Version**: Every publication advances a nonwrapping version. Check [`SwmrCell::try_reserve_write`] before writing near exhaustion.
+//! - **Pinning**: Each guard fixes an object, not its contents. Its version is a protection lower bound, not a snapshot identifier.
 //!
 //! ## Typical Usage
 //!
@@ -38,25 +38,34 @@
 //! // 6. Manually collect garbage (optional, happens automatically too)
 //! cell.collect();
 //! # };
-//! # #[cfg(feature = "loom")] loom::model(demo);
-//! # #[cfg(not(feature = "loom"))] demo();
+//! # #[cfg(all(feature = "loom", swmr_loom))] loom::model(demo);
+//! # #[cfg(not(all(feature = "loom", swmr_loom)))] demo();
 //! ```
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(not(feature = "std"))]
 extern crate alloc;
 
-#[cfg(all(not(feature = "std"), any(test, feature = "loom")))]
+#[cfg(all(not(feature = "std"), any(test, all(feature = "loom", swmr_loom))))]
 extern crate std;
 
-mod shim;
+#[cfg(all(swmr_loom, not(feature = "loom")))]
+compile_error!("--cfg swmr_loom requires the loom feature");
 
-#[cfg(all(test, not(feature = "loom")))]
+mod reclaim;
+mod shim;
+mod write;
+
+pub use reclaim::ReclaimStats;
+use reclaim::{Policy, Reclamation};
+pub use write::{WritePermit, WriteRejection};
+
+#[cfg(all(test, not(all(feature = "loom", swmr_loom))))]
 mod tests;
 use crate::shim::{Arc, AtomicPtr, AtomicUsize, Box, Cell, Mutex, Ordering, Vec, VecDeque};
 use core::{
-    any::type_name, fmt, hint::spin_loop, marker::PhantomData, mem::replace, ops::Deref,
-    ptr::NonNull,
+    any::type_name, fmt, hint::spin_loop, marker::PhantomData, mem::replace, num::NonZeroUsize,
+    ops::Deref, ptr::NonNull,
 };
 
 pub use swmr_barrier::{Accelerated, Backend, BarrierError, Portable};
@@ -82,7 +91,7 @@ pub(crate) const INACTIVE_VERSION: usize = usize::MAX;
 pub struct SwmrCell<T: 'static, B: Backend = Portable> {
     shared: Arc<SharedState<T, B>>,
     garbage: GarbageSet<T>,
-    auto_reclaim_threshold: Option<usize>,
+    reclamation: Reclamation,
 }
 
 impl<T: 'static> SwmrCell<T, Portable> {
@@ -102,13 +111,20 @@ impl<T: 'static> SwmrCell<T, Portable> {
         SwmrCellBuilder::default()
     }
 
-    /// Publish a value and perform infallible portable automatic collection.
+    /// Publish with the infallible portable barrier.
+    ///
+    /// # Panics
+    /// Panics before publication on version exhaustion. To retain the input,
+    /// use [`Self::try_reserve_write`] first.
     pub fn store(&mut self, data: T) {
         self.try_store(data)
             .expect("the portable barrier is infallible");
     }
 
     /// Update the value with the portable backend.
+    ///
+    /// # Panics
+    /// Panics before invoking the closure on version exhaustion.
     pub fn update<F: FnOnce(&T) -> T>(&mut self, f: F) {
         self.try_update(f)
             .expect("the portable barrier is infallible");
@@ -177,37 +193,13 @@ impl<T: 'static, B: Backend> SwmrCell<T, B> {
     /// If automatic collection fails, the new value has already been published
     /// and the version advanced. Retired values are retained. Retry collection
     /// with [`Self::try_collect`], not by repeating the write.
+    ///
+    /// # Panics
+    /// At version `usize::MAX - 1`, panics before publishing and drops the
+    /// input. Use [`Self::try_reserve_write`] for recoverable admission.
+    #[inline]
     pub fn try_store(&mut self, data: T) -> Result<(), BarrierError> {
-        self.store_then(data, Self::try_collect)
-    }
-
-    fn store_then(
-        &mut self,
-        data: T,
-        collect: impl FnOnce(&mut Self) -> Result<(), BarrierError>,
-    ) -> Result<(), BarrierError> {
-        let new_ptr = Box::into_raw(Box::new(data));
-        let old_ptr = self.shared.ptr.swap(new_ptr, Ordering::Release);
-
-        // Increment global version.
-        // The old value belongs to the previous version (the one before this increment).
-        // 增加全局版本。
-        // 旧值属于前一个版本（此次增加之前的那个）。
-        let old_version = self.shared.global_version.fetch_add(1, Ordering::AcqRel);
-
-        if let Some(ptr) = NonNull::new(old_ptr) {
-            // The writer owns the retired allocation. Existing pins can still
-            // borrow it, so keep it as a raw pointer until reclamation.
-            self.garbage.add(Retired(ptr), old_version);
-        }
-
-        // Auto-reclaim
-        if let Some(threshold) = self.auto_reclaim_threshold
-            && self.garbage.len() > threshold
-        {
-            collect(self)?;
-        }
-        Ok(())
+        self.reserve_write().try_store(data)
     }
 
     /// Get a reference to the previously stored value, if any.
@@ -245,8 +237,8 @@ impl<T: 'static, B: Backend> SwmrCell<T, B> {
     /// cell.store(3);
     /// assert_eq!(cell.previous(), Some(&2)); // Previous value is 2
     /// # };
-    /// # #[cfg(feature = "loom")] loom::model(demo);
-    /// # #[cfg(not(feature = "loom"))] demo();
+    /// # #[cfg(all(feature = "loom", swmr_loom))] loom::model(demo);
+    /// # #[cfg(not(all(feature = "loom", swmr_loom)))] demo();
     /// ```
     #[inline]
     pub fn previous(&self) -> Option<&T> {
@@ -275,18 +267,24 @@ impl<T: 'static, B: Backend> SwmrCell<T, B> {
     /// 使用闭包更新值。
     /// 闭包接收当前值并应返回新值。
     /// 如果自动回收失败，更新仍然可见。
+    ///
+    /// `try` refers to collection, **not** a fallible closure. If the closure
+    /// panics nothing was published. A barrier error only follows publication.
+    ///
+    /// # Panics
+    /// At version `usize::MAX - 1`, panics before calling `f`. Check admission
+    /// with [`Self::try_reserve_write`] to avoid this panic.
     #[inline]
     pub fn try_update<F>(&mut self, f: F) -> Result<(), BarrierError>
     where
         F: FnOnce(&T) -> T,
     {
-        let new_value = f(self.get());
-        self.try_store(new_value)
+        self.reserve_write().try_update(f)
     }
 
     /// Get the current global version.
     ///
-    /// The version is incremented each time `try_store()` (or `store()` on the portable backend) is called.
+    /// Each committed write advances this counter, including writes that return a barrier error.
     ///
     /// 获取当前全局版本。
     /// 每次写入时版本会增加。
@@ -303,62 +301,71 @@ impl<T: 'static, B: Backend> SwmrCell<T, B> {
         self.garbage.len()
     }
 
-    /// Manually try to reclaim retired values.
+    /// Return writer-local scan and reclamation counters.
+    pub fn reclaim_stats(&self) -> ReclaimStats {
+        // One retirement per published version. Derive the exact count, even
+        // after a destructor unwinds, without bookkeeping in the drop loop.
+        ReclaimStats {
+            scans: self.reclamation.scans,
+            reclaimed: self.version() - self.garbage_count(),
+            consecutive_stalls: self.reclamation.consecutive_stalls,
+        }
+    }
+
+    /// Immediately scan and drain all eligible values, ignoring automatic
+    /// scheduling and batch limits. The newest two retirements are retained.
     ///
-    /// On barrier failure, no reader slots are removed, the reclamation
-    /// threshold is unchanged, and no retired value is freed.
-    /// 屏障失败时，不更新回收阈值或释放退休值。
+    /// On barrier failure this call removes no slots, advances no watermark
+    /// and frees no values. Registration may independently prune dead slots.
     pub fn try_collect(&mut self) -> Result<(), BarrierError> {
-        self.collect_with(B::try_heavy)
+        self.collect_with(B::try_heavy, false)
     }
 
     fn collect_with(
         &mut self,
         heavy: impl FnOnce(&B) -> Result<(), BarrierError>,
+        automatic: bool,
     ) -> Result<(), BarrierError> {
-        // In this design, we don't necessarily advance the version just for collection.
-        // But we need to find min_active_version.
+        let gc = &mut self.reclamation;
+        let queue = &mut self.garbage.queue;
 
-        let current_version = self.shared.global_version.load(Ordering::Acquire);
-
-        // Safety limit ensures we never reclaim the most recent retired value (previous).
-        // The most recent retired value has version = current_version - 1.
-        // With safety_limit = current_version - 2, we only reclaim versions < current_version - 2,
-        // so the previous value (version = current_version - 1) is always preserved.
-        // 安全限制确保我们永远不会回收最近退休的值（previous）。
-        // 最近退休的值的版本 = current_version - 1。
-        // 使用 safety_limit = current_version - 2，我们只回收版本 < current_version - 2 的，
-        // 因此上一个值（版本 = current_version - 1）始终被保留。
-        let safety_limit = current_version.saturating_sub(2);
-
-        let mut min_active = current_version;
-
-        // Force memory visibility of any preceding stores and serialize reader streams.
-        // This ensures we see any active readers that have completed their light_barrier.
-        heavy(&self.shared.barrier)?;
-
-        let mut shared_readers = self.shared.readers.lock();
-
-        for arc_slot in shared_readers.iter() {
-            let version = arc_slot.active_version.load(Ordering::Acquire);
-            if version != INACTIVE_VERSION {
-                min_active = min_active.min(version);
-            }
+        // A limited automatic drain can resume a previously certified prefix.
+        // Manual collection always makes a fresh attempt, even with work left.
+        if !automatic || !queue.front().is_some_and(|(v, _)| *v < gc.before) {
+            let version = self.shared.global_version.load(Ordering::Acquire);
+            // Publication precedes this heavy barrier, which pairs with the
+            // reader's light barrier. A failed barrier certifies nothing.
+            heavy(&self.shared.barrier)?;
+            let bound = self.shared.readers.lock().scan(version.saturating_sub(2));
+            // A slot in pin validation can still contain an old version.
+            // This cannot invalidate an already-certified prefix.
+            gc.before = gc.before.max(bound);
+            self.shared
+                .reclaim_before
+                .store(gc.before, Ordering::Release);
+            gc.scan_completed(
+                version,
+                queue.front().is_some_and(|(v, _)| *v < gc.before),
+                automatic,
+            );
         }
 
-        // Clean up dead reader slots (strong_count == 1 means only SharedState holds it)
-        // 清理死读者槽（strong_count == 1 表示只有 SharedState 持有它）
-        shared_readers.retain(|arc_slot| Arc::strong_count(arc_slot) > 1);
-
-        drop(shared_readers);
-
-        let reclaim_threshold = min_active.min(safety_limit);
-
-        self.shared
-            .min_active_version
-            .store(reclaim_threshold, Ordering::Release);
-
-        self.garbage.collect(reclaim_threshold, current_version);
+        // Never run a user destructor under the registry lock. Pop first:
+        // even if Drop unwinds, the queue owns every remaining allocation.
+        let before = match queue.front() {
+            Some((first, _)) if automatic => {
+                // Versions increase strictly: this interval contains at most
+                // batch values. Keep the safety bound even on saturation.
+                gc.before.min(first.saturating_add(gc.policy.batch.get()))
+            }
+            _ => gc.before,
+        };
+        while let Some((version, _)) = queue.front() {
+            if *version >= before {
+                break;
+            }
+            queue.pop_front();
+        }
         Ok(())
     }
 }
@@ -385,13 +392,13 @@ impl<T: 'static, B: Backend> Drop for SwmrCell<T, B> {
 /// require_send::<SwmrReaderFactory<Cell<u32>>>();
 /// ```
 ///
-/// Unlike `LocalReader`, which is `!Sync` and bound to a single thread,
+/// Unlike `LocalReader`, which is `!Sync` but movable when `T: Send + Sync`,
 /// `SwmrReaderFactory` is `Clone`, and is `Sync` when `T: Send + Sync`. It holds a reference to the shared state
 /// but does not register a reader slot until `local_reader()` is called.
 ///
 /// 可以跨线程共享的用于创建 `LocalReader` 的句柄。
 ///
-/// 与 `!Sync` 且绑定到单个线程的 `LocalReader` 不同，
+/// 与 `!Sync` 的 `LocalReader` 不同，
 /// `SwmrReaderFactory` 可克隆，在 `T: Send + Sync` 时实现 `Sync`。它持有共享状态的引用，
 /// 但直到调用 `local_reader()` 时才注册读者槽。
 pub struct SwmrReaderFactory<T: 'static, B: Backend = Portable> {
@@ -429,7 +436,7 @@ impl<T: 'static, B: Backend> fmt::Debug for SwmrReaderFactory<T, B> {
 ///
 /// 用于配置和创建 SWMR 单元的构建器。
 pub struct SwmrCellBuilder<T, B: Backend = Portable> {
-    auto_reclaim_threshold: Option<usize>,
+    policy: Policy,
     barrier: B,
     marker: PhantomData<T>,
 }
@@ -438,25 +445,42 @@ impl<T: 'static, B: Backend> SwmrCellBuilder<T, B> {
     /// Sets the threshold for automatic garbage reclamation.
     ///
     /// When the number of retired objects exceeds this threshold,
-    /// garbage collection is triggered automatically during a write.
+    /// writes trigger automatic reclamation, subject to the retry interval.
     ///
     /// Set to `None` to disable automatic reclamation.
     /// Default is `Some(16)`.
     ///
     /// 设置自动垃圾回收的阈值。
-    /// 当已退休对象的数量超过此阈值时，将在 `store` 期间自动触发垃圾回收。
+    /// 当退休队列长度超过此阈值时，按重试间隔在写入时自动触发回收。
     /// 设置为 `None` 以禁用自动回收。
     /// 默认为 `Some(16)`。
     #[inline]
     pub fn auto_reclaim_threshold(mut self, threshold: Option<usize>) -> Self {
-        self.auto_reclaim_threshold = threshold;
+        self.policy.threshold = threshold;
+        self
+    }
+
+    /// After a successful automatic scan with no eligible retirement, wait
+    /// 2, 4, 8, ... additional publications, capped at this limit (default 64).
+    /// Set to 1 to scan on every write above threshold, as in 0.4.0.
+    /// This is not a memory bound. A manual collection always scans immediately.
+    pub fn max_reclaim_interval(mut self, writes: NonZeroUsize) -> Self {
+        self.policy.max_interval = writes;
+        self
+    }
+
+    /// Limit automatic destruction to this many values per write (default:
+    /// unlimited). Does not bound destructor time, manual collection or shutdown.
+    /// A batch of 1 cannot reduce a backlog while every write adds a retirement.
+    pub fn auto_reclaim_batch(mut self, values: NonZeroUsize) -> Self {
+        self.policy.batch = values;
         self
     }
 
     /// Change the backend before constructing the cell.
     pub fn with_backend<C: Backend>(self, backend: C) -> SwmrCellBuilder<T, C> {
         SwmrCellBuilder {
-            auto_reclaim_threshold: self.auto_reclaim_threshold,
+            policy: self.policy,
             barrier: backend,
             marker: PhantomData,
         }
@@ -471,15 +495,15 @@ impl<T: 'static, B: Backend> SwmrCellBuilder<T, B> {
             retired_at_shutdown: Mutex::new(GarbageSet::new()),
             ownership: PhantomData,
             global_version: AtomicUsize::new(0),
-            min_active_version: AtomicUsize::new(0),
+            reclaim_before: AtomicUsize::new(0),
             ptr: AtomicPtr::new(Box::into_raw(Box::new(data))),
-            readers: Mutex::new(Vec::new()),
+            readers: Mutex::new(Registry::new()),
         });
 
         SwmrCell {
             shared,
             garbage: GarbageSet::new(),
-            auto_reclaim_threshold: self.auto_reclaim_threshold,
+            reclamation: Reclamation::new(self.policy),
         }
     }
 }
@@ -487,7 +511,7 @@ impl<T: 'static, B: Backend> SwmrCellBuilder<T, B> {
 impl<T: 'static> Default for SwmrCellBuilder<T, Portable> {
     fn default() -> Self {
         SwmrCellBuilder {
-            auto_reclaim_threshold: Some(AUTO_RECLAIM_THRESHOLD),
+            policy: Policy::default(),
             barrier: Portable,
             marker: PhantomData,
         }
@@ -554,32 +578,54 @@ impl<T> GarbageSet<T> {
             .back()
             .map(|(_, node)| unsafe { node.0.as_ref() })
     }
+}
 
-    /// Add a retired node to the set for the current version.
-    ///
-    /// 将已退休节点添加到当前版本的集合中。
-    #[inline]
-    fn add(&mut self, node: Retired<T>, current_version: usize) {
-        self.queue.push_back((current_version, node));
+/// Separate slow-path maintenance from value reclamation. Do not lock, count
+/// references or update shared metrics during pin/unpin.
+struct Registry {
+    slots: Vec<Arc<ReaderSlot>>,
+    cursor: usize,
+}
+
+impl Registry {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            cursor: 0,
+        }
     }
 
-    /// Reclaim garbage that is safe to delete.
-    ///
-    /// Garbage from versions older than `min_active_version` is dropped.
-    ///
-    /// 回收可以安全删除的垃圾。
-    ///
-    /// 来自比 `min_active_version` 更旧的版本的垃圾将被 drop。
-    #[inline]
-    fn collect(&mut self, min_active_version: usize, _current_version: usize) {
-        // We reclaim everything that is strictly older than min_active_version.
-        // If min_active_version == current_version, then everything (all < current_version) is reclaimed.
-        while let Some((version, _)) = self.queue.front() {
-            if *version >= min_active_version {
-                break;
+    fn register(&mut self, slot: Arc<ReaderSlot>) {
+        // Check a bounded number of slots on growth, even on read-only
+        // workloads and after writer shutdown. A full periodic sweep would
+        // impose an O(n) latency spike on one registering reader. Vec growth
+        // itself is still amortized, not worst-case constant time.
+        if self.slots.len() >= 64 {
+            for _ in 0..4 {
+                if self.cursor >= self.slots.len() {
+                    self.cursor = 0;
+                }
+                // Only the registry owns a dead slot. There are no weak
+                // handles, and reader clones always register fresh slots.
+                if Arc::strong_count(&self.slots[self.cursor]) == 1 {
+                    self.slots.swap_remove(self.cursor);
+                } else {
+                    self.cursor += 1;
+                }
             }
-            self.queue.pop_front(); // Box<T> is dropped here
         }
+        self.slots.push(slot);
+    }
+
+    fn scan(&mut self, mut bound: usize) -> usize {
+        // Inspect even stale slots before pruning. Only the acquired version,
+        // never a reference count, constrains value reclamation. Idle is MAX.
+        for slot in &self.slots {
+            bound = bound.min(slot.active_version.load(Ordering::Acquire));
+        }
+        self.slots.retain(|slot| Arc::strong_count(slot) > 1);
+        self.cursor = 0;
+        bound
     }
 }
 
@@ -599,10 +645,10 @@ pub(crate) struct ReaderSlot {
 
 /// Global shared state for the version GC domain.
 ///
-/// Contains the global version, the minimum active version, the data pointer, and the list of reader slots.
+/// Contains publication state, a reclamation watermark and the reader registry.
 ///
 /// version GC 域的全局共享状态。
-/// 包含全局版本、最小活跃版本、数据指针和读者槽列表。
+/// 包含全局版本、回收界线、数据指针和读者槽表。
 #[repr(align(64))]
 pub(crate) struct SharedState<T: 'static, B: Backend = Portable> {
     barrier: B,
@@ -612,15 +658,15 @@ pub(crate) struct SharedState<T: 'static, B: Backend = Portable> {
     /// The global monotonic version counter.
     /// 全局单调版本计数器。
     pub(crate) global_version: AtomicUsize,
-    /// The minimum version among all active readers (cached for performance).
-    /// 所有活跃读者中的最小版本（为性能而缓存）。
-    pub(crate) min_active_version: AtomicUsize,
+    /// Exclusive, monotone reclamation boundary, not a live reader minimum.
+    /// 单调的回收界线，并非实时最小读者版本。
+    pub(crate) reclaim_before: AtomicUsize,
     /// The current data pointer.
     /// 当前数据指针。
     pub(crate) ptr: AtomicPtr<T>,
     /// List of all registered reader slots. Protected by a Mutex.
     /// 所有注册读者槽的列表。由 Mutex 保护。
-    pub(crate) readers: Mutex<Vec<Arc<ReaderSlot>>>,
+    readers: Mutex<Registry>,
 }
 
 impl<T: 'static, B: Backend> Drop for SharedState<T, B> {
@@ -639,7 +685,7 @@ impl<T: 'static, B: Backend> Drop for SharedState<T, B> {
 /// A reader thread's local version state.
 ///
 /// Each reader thread should create exactly one `LocalReader` via `SwmrCell::local_reader()`.
-/// It is `!Sync` (due to `Cell`) and must be stored per-thread.
+/// It is `!Sync` (due to `Cell`), but movable when `T: Send + Sync`.
 ///
 /// The `LocalReader` is used to:
 /// - Pin the thread to the current version via `pin()`.
@@ -649,7 +695,7 @@ impl<T: 'static, B: Backend> Drop for SharedState<T, B> {
 ///
 /// 读者线程的本地版本状态。
 /// 每个读者线程应该通过 `SwmrCell::local_reader()` 创建恰好一个 `LocalReader`。
-/// 它是 `!Sync` 的（因为 `Cell`），必须在每个线程中存储。
+/// 它是 `!Sync` 的（因为 `Cell`）；当 `T: Send + Sync` 时可移交给另一个线程。
 /// `LocalReader` 用于：
 /// - 通过 `pin()` 将线程钉住到当前版本。
 /// - 获取保护对值访问的 `PinGuard`，可以解引用来读取值。
@@ -667,7 +713,7 @@ impl<T: 'static, B: Backend> LocalReader<T, B> {
         });
 
         // Register the reader immediately in the shared readers list
-        shared.readers.lock().push(Arc::clone(&slot));
+        shared.readers.lock().register(Arc::clone(&slot));
 
         LocalReader {
             slot,
@@ -676,47 +722,6 @@ impl<T: 'static, B: Backend> LocalReader<T, B> {
         }
     }
 
-    /// Pin this thread to the current version.
-    ///
-    /// Returns a `PinGuard` that keeps the thread pinned for its lifetime.
-    /// The guard can be dereferenced to access the current value.
-    ///
-    /// **Reentrancy**: This method is reentrant. Multiple calls can be nested, and the thread
-    /// remains pinned until all returned guards are dropped. You can also clone a guard to create
-    /// additional references: `let guard2 = guard1.clone();`
-    ///
-    /// **Example**:
-    /// ```ignore
-    /// let local = cell.local_reader();
-    /// let guard1 = local.pin();
-    /// let value = *guard1;  // Dereference to read
-    /// let guard2 = local.pin();  // Reentrant call
-    /// let guard3 = guard1.clone();     // Clone for nested scope
-    /// // Thread remains pinned until all three guards are dropped
-    /// ```
-    ///
-    /// While pinned, the thread is considered "active" at a particular version,
-    /// and the garbage collector will not reclaim data from that version.
-    ///
-    /// 将此线程钉住到当前版本。
-    ///
-    /// 返回一个 `PinGuard`，在其生命周期内保持线程被钉住。
-    /// 可以解引用该守卫来访问当前值。
-    ///
-    /// **可重入性**：此方法是可重入的。多个调用可以嵌套，线程在所有返回的守卫被 drop 之前保持被钉住。
-    /// 你也可以克隆一个守卫来创建额外的引用：`let guard2 = guard1.clone();`
-    ///
-    /// **示例**：
-    /// ```ignore
-    /// let local = cell.local_reader();
-    /// let guard1 = local.pin();
-    /// let value = *guard1;  // 解引用来读取
-    /// let guard2 = local.pin();  // 可重入调用
-    /// let guard3 = guard1.clone();     // 克隆用于嵌套作用域
-    /// // 线程保持被钉住直到所有三个守卫被 drop
-    /// ```
-    ///
-    /// 当被钉住时，线程被认为在特定版本"活跃"，垃圾回收器不会回收该版本的数据。
     /// Check if this reader is currently pinned.
     ///
     /// 检查此读者当前是否被 pin。
@@ -738,21 +743,40 @@ impl<T: 'static, B: Backend> LocalReader<T, B> {
         self.shared.global_version.load(Ordering::Acquire)
     }
 
+    /// Capture a pointer protected until the returned guard is dropped.
+    /// A nested pin reloads the pointer using the existing protection version.
+    /// Cloning a guard instead preserves the exact same pointer.
+    ///
+    /// # Panics
+    /// Panics before modifying the slot if the nesting count is exhausted.
+    ///
+    /// ```
+    /// # let demo = || {
+    /// use swmr_cell::SwmrCell;
+    /// let mut cell = SwmrCell::new(10);
+    /// let reader = cell.local_reader();
+    /// let outer = reader.pin();
+    /// cell.store(11);
+    /// let nested = reader.pin();
+    /// let cloned = outer.clone();
+    /// assert_eq!((*outer, *nested, *cloned), (10, 11, 10));
+    /// assert_eq!(nested.version(), outer.version());
+    /// drop((outer, nested));
+    /// assert!(reader.is_pinned());
+    /// drop(cloned);
+    /// assert!(!reader.is_pinned());
+    /// # };
+    /// # #[cfg(all(feature = "loom", swmr_loom))] loom::model(demo);
+    /// # #[cfg(not(all(feature = "loom", swmr_loom)))] demo();
+    /// ```
     #[inline]
     pub fn pin(&self) -> PinGuard<'_, T, B> {
         let pin_count = self.pin_count.get();
 
-        // Reentrant pin: the version is already protected by the outer pin.
-        // Just increment count and reuse the existing pinned pointer.
-        // 可重入 pin：版本已经被外层 pin 保护。
-        // 只需增加计数并复用现有的 pinned 指针。
+        // Nested pins protect the same lower bound, not necessarily the
+        // same object. Acquire a new pointer; only clone reuses the old one.
         if pin_count > 0 {
-            self.pin_count.set(pin_count + 1);
-
-            // Load the pointer that corresponds to our already-pinned version.
-            // Since we're reentrant, we should see the same or newer pointer.
-            // 加载与我们已 pin 版本对应的指针。
-            // 由于是可重入的，我们应该看到相同或更新的指针。
+            self.add_pin(pin_count);
             let ptr = self.shared.ptr.load(Ordering::Acquire);
             let version = self.slot.active_version.load(Ordering::Acquire);
 
@@ -777,9 +801,9 @@ impl<T: 'static, B: Backend> LocalReader<T, B> {
 
             // Check if our version is still valid (not yet reclaimed).
             // 检查我们的版本是否仍然有效（尚未被回收）。
-            let min_active = self.shared.min_active_version.load(Ordering::Acquire);
+            let reclaim_before = self.shared.reclaim_before.load(Ordering::Acquire);
 
-            if current_version >= min_active {
+            if current_version >= reclaim_before {
                 break current_version;
             }
 
@@ -801,6 +825,13 @@ impl<T: 'static, B: Backend> LocalReader<T, B> {
             ptr,
             version,
         }
+    }
+
+    #[inline]
+    fn add_pin(&self, count: usize) {
+        debug_assert_ne!(count, 0);
+        self.pin_count
+            .set(count.checked_add(1).expect("pin count exhausted"));
     }
 
     /// Create a new `SwmrReaderFactory` from this `LocalReader`.
@@ -829,7 +860,7 @@ impl<T: 'static, B: Backend> LocalReader<T, B> {
     #[inline]
     pub fn into_swmr(self) -> SwmrReaderFactory<T, B> {
         SwmrReaderFactory {
-            shared: self.shared.clone(),
+            shared: self.shared,
         }
     }
 }
@@ -875,15 +906,16 @@ pub struct PinGuard<'a, T: 'static, B: Backend = Portable> {
     /// The pointer captured at pin time for snapshot semantics.
     /// 在 pin 时捕获的指针，用于快照语义。
     ptr: *const T,
-    /// The version at pin time.
-    /// pin 时的版本。
+    /// The protection lower bound, not the identity of the captured object.
     version: usize,
 }
 
 impl<T: 'static, B: Backend> PinGuard<'_, T, B> {
-    /// Get the version that this guard is pinned to.
+    /// A protection lower bound, not a snapshot identifier. Even the first
+    /// pin loads the version and pointer separately. For exact identity, carry
+    /// an application sequence number in the immutable payload.
     ///
-    /// 获取此守卫被 pin 到的版本。
+    /// 保护版本是下界，不是精确的快照编号。
     #[inline]
     pub fn version(&self) -> usize {
         self.version
@@ -895,27 +927,28 @@ impl<'a, T, B: Backend> Deref for PinGuard<'a, T, B> {
 
     /// Dereference to access the pinned value.
     ///
-    /// Returns a reference to the value that was current when this guard was created.
-    /// This provides snapshot semantics - the value won't change during the guard's lifetime.
-    ///
-    /// 解引用以访问被 pin 的值。
-    ///
-    /// 返回对创建此守卫时当前值的引用。
-    /// 这提供了快照语义 - 在守卫的生命周期内值不会改变。
+    /// The object identity is stable; `T` may still have interior mutability.
     #[inline]
     fn deref(&self) -> &T {
-        // Safety: pin() guarantees pinned_version >= min_active,
-        // and the pointer was captured at pin time.
-        // The value is valid as long as guard is held.
-        // 安全性：pin() 保证 pinned_version >= min_active，
-        // 并且指针在 pin 时被捕获。
-        // 只要 guard 被持有，值就是有效的。
+        // SAFETY: registration and the writer scan use one mutex. A new
+        // registration after that scan observes its preceding publications.
+        // Otherwise the first pin announces its version before light, then
+        // loads the pointer after light. If a successful post-publication
+        // heavy + scan misses that announcement, the paired Store→Load
+        // barriers force the pointer load to see that publication or newer.
+        // If seen, the slot bounds reclamation: acquiring version N makes
+        // the subsequent pointer load see at least N. The validation can
+        // retry stale announcements; the post-scan watermark alone is NOT
+        // the barrier pair. Nested pins reload under the same protection;
+        // clones retain the exact pointer. Only the final release clears
+        // the slot, and the borrowed reader keeps shared state (including
+        // retirements handed off by a departing writer) alive throughout.
         unsafe { &*self.ptr }
     }
 }
 
 impl<'a, T, B: Backend> Clone for PinGuard<'a, T, B> {
-    /// Clone this guard to create a nested pin.
+    /// Clone the same captured pointer and protection version, unlike a fresh nested pin.
     ///
     /// Cloning increments the pin count, and the thread remains pinned until all cloned guards
     /// are dropped. This allows multiple scopes to hold pins simultaneously.
@@ -924,6 +957,9 @@ impl<'a, T, B: Backend> Clone for PinGuard<'a, T, B> {
     ///
     /// 克隆会增加 pin 计数，线程保持被钉住直到所有克隆的守卫被 drop。
     /// 这允许多个作用域同时持有 pin。
+    ///
+    /// # Panics
+    /// Panics before incrementing a full pin count.
     #[inline]
     fn clone(&self) -> Self {
         let pin_count = self.local.pin_count.get();
@@ -934,7 +970,7 @@ impl<'a, T, B: Backend> Clone for PinGuard<'a, T, B> {
              This indicates incorrect API usage or a library bug."
         );
 
-        self.local.pin_count.set(pin_count + 1);
+        self.local.add_pin(pin_count);
 
         PinGuard {
             local: self.local,
@@ -948,21 +984,19 @@ impl<'a, T, B: Backend> Drop for PinGuard<'a, T, B> {
     #[inline]
     fn drop(&mut self) {
         let pin_count = self.local.pin_count.get();
-
-        assert!(
-            pin_count > 0,
-            "BUG: Dropping a PinGuard in an unpinned state (pin_count = 0). \
-             This indicates incorrect API usage or a library bug."
-        );
-
+        // The counter is local. Only the final guard publishes inactivity;
+        // an earlier drop must leave the entire protection interval intact.
         if pin_count == 1 {
+            self.local.pin_count.set(0);
             self.local
                 .slot
                 .active_version
                 .store(INACTIVE_VERSION, Ordering::Release);
+        } else {
+            self.local
+                .pin_count
+                .set(pin_count.checked_sub(1).expect("pin guard underflow"));
         }
-
-        self.local.pin_count.set(pin_count - 1);
     }
 }
 
@@ -1005,7 +1039,7 @@ impl<T: fmt::Debug + 'static, B: Backend> fmt::Debug for SwmrCell<T, B> {
             .field("value", self.get())
             .field("version", &self.version())
             .field("garbage_count", &self.garbage_count())
-            .field("reclaim_threshold", &self.auto_reclaim_threshold)
+            .field("reclaim_threshold", &self.reclamation.policy.threshold)
             .field("backend", &type_name::<B>())
             .finish()
     }

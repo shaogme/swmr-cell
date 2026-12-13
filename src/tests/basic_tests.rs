@@ -379,7 +379,11 @@ fn test_pin_version_across_modes() {
 
         cell.try_store(2).unwrap();
         let nested = local.pin();
+        let clone = outer.clone();
+        assert_eq!((*outer, *nested, *clone), (1, 2, 1));
         assert_eq!(nested.version(), outer.version());
+        assert_eq!(clone.version(), outer.version());
+        drop(clone);
 
         drop(outer);
         assert!(local.is_pinned());

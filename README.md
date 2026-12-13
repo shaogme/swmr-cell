@@ -194,29 +194,50 @@ You can customize the garbage collection behavior using `SwmrCell::builder()`:
 use swmr_cell::SwmrCell;
 
 let mut cell = SwmrCell::builder()
-    .auto_reclaim_threshold(Some(128)) // Trigger GC automatically after 128 stores (default: 16)
+    .auto_reclaim_threshold(Some(128)) // When the queue exceeds 128 (default: 16)
+    .max_reclaim_interval(16.try_into().unwrap()) // Retry within 16 more writes
+    .auto_reclaim_batch(32.try_into().unwrap())   // Up to 32 destructors per write
     // .auto_reclaim_threshold(None)   // Disable automatic GC
     .build(0);
 ```
 
-- **auto_reclaim_threshold**: Controls how many retired objects are buffered before scanning readers for reclamation. Larger values reduce GC overhead but increase memory usage.
+- The queue must **exceed** the threshold. After an automatic scan finds no eligible values, retry after 2, 4, 8, … further publications, capped at 64 by default. Set `max_reclaim_interval` to 1 for the eager 0.4.0 behavior. A failed barrier is an error, not a stalled scan. Manual `try_collect()` always scans immediately.
+- `auto_reclaim_batch` limits how many eligible values one write can destroy (default unlimited). A later write may continue a previously certified prefix without another barrier. A limit of one cannot drain a growing queue. The limit does not apply to manual collection or shutdown and cannot bound the runtime of a destructor.
+- `garbage_count()` reports backlog; `reclaim_stats()` reports successful scans, retirements reclaimed and consecutive stalled scans. Long pins can still retain arbitrarily many values. Fewer scans do not cap memory.
 
-## How It Works
+### Before and after commit
 
-1. **Versions**: The cell maintains a global monotonic version counter. Each `store` increments the version.
-2. **Readers**: Each `LocalReader` has a slot where it publishes the version it is currently accessing (`active_version`).
-3. **Reclamation**: When the writer updates the value, the old value is added to a garbage queue with the version it belonged to.
-4. **Collection**: After a successful heavy barrier, the writer scans all active reader slots. It calculates the minimum version currently visible to any reader. Any garbage from versions strictly older than this minimum is safe to reclaim.
+`try_update(FnOnce(&T) -> T)` runs the closure once, not as a fallible business operation. A panic in the closure occurs before publication. A returned `BarrierError` from an automatic collection occurs **after** publication; retry only `try_collect()`. An unwinding destructor can also interrupt collection after publication.
 
-## Safety
+Version 0 is the initial value; `usize::MAX` is reserved for inactive slots. At `usize::MAX - 1`, further direct writes panic before publishing or running an update closure. This can matter on 32-bit platforms. For recoverable admission, check a one-use permit first:
 
-- `LocalReader` is `!Sync` and must remain on the thread that uses it.
-- `PinGuard` is bound to the lifetime of the `LocalReader` and prevents the underlying data from being freed while held.
-- Accessing the data via `PinGuard` is safe because the writer guarantees that no version visible to an active reader will be deallocated.
+```rust
+use swmr_cell::{SwmrCell, WriteRejection};
+
+let mut cell = SwmrCell::new(String::new());
+let input = String::from("next");
+match cell.try_reserve_write(256) {
+    Err(WriteRejection::VersionExhausted) => { /* replace the cell; still own input */ }
+    Err(WriteRejection::BacklogFull) => { /* release pins and collect; still own input */ }
+    Ok(permit) => permit.try_store(input).unwrap(), // portable
+}
+```
+
+This exclusive permit checks the version and retirement budget, not allocator capacity. Use it **for every write** to enforce a backlog bound in objects, not bytes. Allow at least three because the two newest retirements are retained. Use `usize::MAX` for the version check alone. Dropping a permit without writing changes nothing.
+
+## Snapshots and reclamation
+
+1. A guard fixes object identity, not interior mutability. `guard.version()` is a **protection lower bound**, not an exact ID. The pointer and version are loaded separately. A nested `pin()` can see a newer pointer with the old bound; `guard.clone()` keeps the original pointer. Store a business sequence in the immutable payload if it must match exactly. Nesting overflow panics before changing the count.
+2. A single writer publishes the pointer before the new version. Readers announce a version before the light barrier, validate the watermark and then capture a pointer. The writer scans after a successful paired heavy barrier. The certified prefix excludes every version at or above the lowest active version or the current version minus two (saturating). The post-scan watermark is not a substitute for the barrier pair.
+3. `LocalReader` is `!Sync`, not thread-affine: an unborrowed handle can move when `T: Send + Sync`. Reuse one per worker. A factory clone is cheap; cloning a reader registers a new slot. Registration checks up to four old slots once the registry reaches 64. Collection also removes dead slots. No worker runs when idle.
+4. Stop admitting readers, let guards go, explicitly collect, then drop the writer, factories and readers. If the writer exits first, the last shared owner inherits the remaining destruction work. Even an idle factory keeps the queue alive.
+
+See [reclamation measurements and tradeoffs](docs/reclamation.md).
 
 ## Testing
 
-Run `cargo test --locked` for native tests and `LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests` for the same bounded model runs as CI. Loom exercises portable fences only. Set `SWMR_REQUIRE_ACCELERATED=1` on a supported machine to make a failed probe fail the native tests instead of skipping acceleration.
+- Native: `cargo test --locked`. On supported machines require acceleration with `SWMR_REQUIRE_ACCELERATED=1`. `--features loom` alone and `--all-features` remain native.
+- Model: `RUSTFLAGS="--cfg swmr_loom" LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests`. Set the same `RUSTDOCFLAGS` for modeled doctests. This opt-in models only Portable, not OS barriers. Do not enable the published 0.2.0 barrier's own `loom` feature independently in a native dependency graph.
 
 ## License
 

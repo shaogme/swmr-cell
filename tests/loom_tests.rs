@@ -1,11 +1,17 @@
 //! Loom-based concurrency tests
 //!
-//! Run with: `cargo test --features loom --test loom_tests`
+//! Run with: `RUSTFLAGS="--cfg swmr_loom" cargo test --features loom --test loom_tests`
 
-#![cfg(feature = "loom")]
+#![cfg(all(feature = "loom", swmr_loom))]
 
-use loom::model::Builder;
-use loom::thread;
+use loom::{
+    model::Builder,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    thread,
+};
 use swmr_cell::SwmrCell;
 
 /// Test: Multiple readers can safely read concurrently
@@ -258,7 +264,7 @@ fn loom_fast_load_drop_cycles() {
     });
 }
 
-/// Test: No active readers - GC should reclaim all garbage
+/// Without pins GC reclaims eligible garbage but retains the newest two.
 #[test]
 fn loom_gc_with_no_active_readers() {
     loom::model(|| {
@@ -270,8 +276,9 @@ fn loom_gc_with_no_active_readers() {
         cell.store(3i32);
         cell.store(4i32);
 
-        // Collect - should reclaim all since no guards are active
         cell.collect();
+        assert_eq!(cell.garbage_count(), 2);
+        assert_eq!(cell.reclaim_stats().reclaimed, 1);
 
         // Now load and verify latest value
         let guard = local.pin();
@@ -582,7 +589,7 @@ fn loom_multiple_guards_same_reader() {
     });
 }
 
-/// Test: local observes values from valid range across pin/unpin cycles
+/// A reader cannot observe publication in reverse across pin/unpin cycles.
 #[test]
 fn loom_reader_monotonic_observation() {
     let mut builder = Builder::new();
@@ -604,6 +611,7 @@ fn loom_reader_monotonic_observation() {
 
             assert!((1..=3).contains(&val1));
             assert!((1..=3).contains(&val2));
+            assert!(val1 <= val2);
         });
 
         // Monotonically increasing stores
@@ -635,45 +643,110 @@ fn loom_reader_holds_guard_during_updates() {
             assert!((0..=3).contains(&initial_value));
         });
 
-        // Writer performs multiple updates
+        // Move beyond the two-generation retention rule and actually scan.
         cell.store(1i32);
         cell.store(2i32);
         cell.store(3i32);
-
+        cell.collect();
         t.join().unwrap();
+        cell.collect();
+        assert_eq!(cell.reclaim_stats().reclaimed, 1);
     });
 }
 
-/// Test: Verify UAF vulnerability due to Store-Load reordering
+// Track individual lifetimes outside the values under observation.
+struct Tracked(usize, Arc<[AtomicUsize; 5]>);
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        assert_eq!(self.1[self.0].fetch_add(1, SeqCst), 0);
+    }
+}
+
 #[test]
-fn loom_use_after_free() {
-    struct Data {
-        dropped: bool,
-    }
-    fn new_data() -> Data {
-        Data { dropped: false }
-    }
-    impl Drop for Data {
-        fn drop(&mut self) {
-            self.dropped = true;
-        }
-    }
-
+fn loom_eligible_prefix_and_out_of_order_guards() {
     loom::model(|| {
-        let mut cell = SwmrCell::new(new_data());
-
-        let r = cell.local_reader();
-        let t = thread::spawn(move || {
-            let guard = r.pin();
-            assert!(!guard.dropped);
+        let drops = Arc::new(core::array::from_fn(|_| AtomicUsize::new(0)));
+        let make = |i| Tracked(i, drops.clone());
+        let mut cell = SwmrCell::new(make(0));
+        cell.store(make(1));
+        let reader = cell.local_reader();
+        let outer = reader.pin();
+        let clone = outer.clone();
+        // The writer moves to another thread while the slot is active.
+        let counters = drops.clone();
+        let writer = thread::spawn(move || {
+            for i in 2..=4 {
+                cell.store(Tracked(i, counters.clone()));
+            }
+            cell.collect();
+            cell
         });
-
-        const WRITE_NUM: usize = 4;
-        for _ in 0..WRITE_NUM {
-            cell.store(new_data());
-        }
+        drop(outer);
+        let mut cell = writer.join().unwrap();
+        let nested = reader.pin();
+        assert_eq!((clone.0, nested.0), (1, 4));
+        assert_eq!(clone.version(), nested.version());
+        assert_eq!(drops[0].load(SeqCst), 1);
+        assert_eq!(drops[1].load(SeqCst), 0);
+        drop(clone);
         cell.collect();
-        t.join().unwrap();
+        assert_eq!(drops[1].load(SeqCst), 0);
+        drop(nested);
+        cell.collect();
+        assert_eq!(drops[1].load(SeqCst), 1);
+        assert_eq!(cell.garbage_count(), 2);
+        drop((cell, reader));
+        assert!(drops.iter().all(|n| n.load(SeqCst) == 1));
+    });
+}
+
+#[test]
+fn loom_writer_exit_defers_remaining_values_to_last_handle() {
+    loom::model(|| {
+        let drops = Arc::new(core::array::from_fn(|_| AtomicUsize::new(0)));
+        let mut cell = SwmrCell::new(Tracked(0, drops.clone()));
+        let reader = cell.local_reader();
+        let guard = reader.pin();
+        let factory = reader.reader_factory();
+        let counters = drops.clone();
+        let writer = thread::spawn(move || {
+            cell.store(Tracked(1, counters));
+            drop(cell);
+        });
+        thread::yield_now();
+        assert_eq!(guard.0, 0);
+        writer.join().unwrap();
+        drop(guard);
+        drop(reader);
+        assert_eq!(drops[0].load(SeqCst), 0);
+        assert_eq!(factory.local_reader().pin().0, 1);
+        drop(factory);
+        assert_eq!(drops[0].load(SeqCst), 1);
+        assert_eq!(drops[1].load(SeqCst), 1);
+    });
+}
+
+#[test]
+fn loom_registration_interleaves_with_collection() {
+    let mut builder = Builder::new();
+    builder.preemption_bound = Some(2);
+    builder.check(|| {
+        let mut cell = SwmrCell::new(0);
+        let factory = cell.reader_factory();
+        cell.store(1);
+        cell.store(2);
+        let reader = thread::spawn(move || {
+            let reader = factory.local_reader();
+            let guard = reader.pin();
+            assert!((2..=3).contains(&*guard));
+            thread::yield_now();
+            assert_eq!(*guard, *guard.clone());
+        });
+        cell.store(3);
+        cell.collect();
+        reader.join().unwrap();
+        cell.collect();
+        assert_eq!(cell.garbage_count(), 2);
     });
 }
 
