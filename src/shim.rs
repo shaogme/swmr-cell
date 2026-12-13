@@ -1,30 +1,24 @@
 #[cfg(not(feature = "loom"))]
-pub use core::cell::Cell;
+pub use core::{
+    cell::Cell,
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+};
 #[cfg(feature = "loom")]
-pub use loom::cell::Cell;
-
-// Atomics (Loom vs Core)
-#[cfg(not(feature = "loom"))]
-pub use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-#[cfg(feature = "loom")]
-pub use loom::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+pub use loom::{
+    cell::Cell,
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+};
 
 #[cfg(not(feature = "loom"))]
 mod memory {
     #[cfg(feature = "std")]
     mod inner {
-        pub use std::boxed::Box;
-        pub use std::collections::VecDeque;
-        pub use std::sync::Arc;
-        pub use std::vec::Vec;
+        pub use std::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
     }
 
     #[cfg(not(feature = "std"))]
     mod inner {
-        pub use alloc::boxed::Box;
-        pub use alloc::collections::VecDeque;
-        pub use alloc::sync::Arc;
-        pub use alloc::vec::Vec;
+        pub use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
     }
 
     pub use inner::*;
@@ -33,9 +27,7 @@ mod memory {
 #[cfg(feature = "loom")]
 mod memory {
     pub use loom::sync::Arc;
-    pub use std::boxed::Box;
-    pub use std::collections::VecDeque;
-    pub use std::vec::Vec;
+    pub use std::{boxed::Box, collections::VecDeque, vec::Vec};
 }
 
 pub use memory::*;
@@ -43,16 +35,18 @@ pub use memory::*;
 // Lock (Mutex) Abstraction
 #[cfg(feature = "loom")]
 mod loom_mutex {
-    pub struct Mutex<T>(loom::sync::Mutex<T>);
+    use loom::sync::{Mutex as LoomMutex, MutexGuard};
+
+    pub struct Mutex<T>(LoomMutex<T>);
 
     impl<T> Mutex<T> {
         #[inline]
         pub fn new(t: T) -> Self {
-            Self(loom::sync::Mutex::new(t))
+            Self(LoomMutex::new(t))
         }
 
         #[inline]
-        pub fn lock(&self) -> loom::sync::MutexGuard<'_, T> {
+        pub fn lock(&self) -> MutexGuard<'_, T> {
             self.0.lock().unwrap()
         }
     }
@@ -117,29 +111,3 @@ pub use locks::*;
 // 确保在 no_std 且没有 spin 的情况下报错
 #[cfg(all(not(feature = "std"), not(feature = "spin"), not(feature = "loom")))]
 compile_error!("To use swmr-cell in no_std, you must enable the 'spin' feature or 'loom' feature.");
-
-#[inline(always)]
-pub fn fence(ordering: Ordering) {
-    #[cfg(feature = "loom")]
-    loom::sync::atomic::fence(ordering);
-    #[cfg(not(feature = "loom"))]
-    core::sync::atomic::fence(ordering);
-}
-
-#[inline(always)]
-pub fn heavy_barrier<const RP: bool>() {
-    if RP {
-        swmr_barrier::heavy_barrier();
-    } else {
-        fence(Ordering::SeqCst);
-    }
-}
-
-#[inline(always)]
-pub fn light_barrier<const RP: bool>() {
-    if RP {
-        swmr_barrier::light_barrier();
-    } else {
-        fence(Ordering::SeqCst);
-    }
-}

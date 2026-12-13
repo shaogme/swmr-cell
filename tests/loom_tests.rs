@@ -676,3 +676,12 @@ fn loom_use_after_free() {
         t.join().unwrap();
     });
 }
+
+#[test]
+fn loom_acceleration_is_unavailable() {
+    use swmr_cell::{Accelerated, BarrierError};
+    assert!(matches!(
+        Accelerated::try_init(),
+        Err(BarrierError::Unsupported)
+    ));
+}

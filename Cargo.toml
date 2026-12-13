@@ -1,19 +1,19 @@
 [package]
 name = "swmr-cell"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 authors = ["Shao G. <shaogme@gmail.com>"]
-description = "A thread-safe single-writer multi-reader cell with wait-free reads and version-based garbage collection"
+description = "A thread-safe single-writer multi-reader cell with lockless reads and version-based garbage collection"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shaogme/swmr-cell"
 documentation = "https://docs.rs/swmr-cell"
-keywords = ["swmr", "wait-free", "rcu", "concurrency", "lock-free"]
+keywords = ["swmr", "rcu", "concurrency", "snapshot", "memory"]
 categories = ["concurrency", "data-structures", "memory-management"]
 
 [dependencies]
 spin = { version = "0.10", optional = true }
 loom = { version = "0.7", optional = true }
-swmr-barrier = "0.1.4"
+swmr-barrier = "0.2.0"
 
 
 [features]

@@ -46,9 +46,13 @@ jobs:
           - name: no_std + spin
             args: --no-default-features --features spin --all-targets
           - name: loom
-            args: --features loom --test loom_tests
+            args: --release --features loom --test loom_tests
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test ${{ matrix.args }}
+      - run: cargo test --locked ${{ matrix.args }}
+        env:
+          # Bound coordinated reader/writer models for predictable CI time.
+          LOOM_MAX_PERMUTATIONS: "20000"
+          SWMR_REQUIRE_ACCELERATED: ${{ matrix.name == 'std' && '1' || '' }}
