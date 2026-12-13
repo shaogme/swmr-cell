@@ -194,28 +194,49 @@ assert_eq!(cell.previous(), Some(&10));
 use swmr_cell::SwmrCell;
 
 let mut cell = SwmrCell::builder()
-    .auto_reclaim_threshold(Some(128)) // 在 128 次存储后自动触发 GC（默认：16）
+    .auto_reclaim_threshold(Some(128)) // 退休队列长度超过 128 时触发（默认：16）
+    .max_reclaim_interval(16.try_into().unwrap()) // 最迟再写 16 次就重试
+    .auto_reclaim_batch(32.try_into().unwrap())   // 每次写入至多析构 32 个值
     .build(0);
 ```
 
-- **auto_reclaim_threshold**：控制在扫描读取者进行回收之前缓冲多少个已退休对象。较大的值会减少 GC 开销，但会增加内存使用。
+- 队列长度必须**超过**阈值。自动扫描成功却没有可回收值时，隔 2、4、8……次新发布再试，间隔默认最多 64 次。将 `max_reclaim_interval` 设为 1 可恢复 0.4.0 超过阈值后每写必扫的行为。屏障错误不算无进展；手动 `try_collect()` 总是立即尝试扫描。
+- `auto_reclaim_batch` 限制单次写入自动析构的对象数，默认不限。后续写入可继续处理已确认安全的前缀，不必重复执行屏障。预算为 1 时，每写一次又退休一个值，无法减小积压。此预算不限制手动回收、退出清理或单个用户析构函数的耗时。
+- `garbage_count()` 返回积压量；`reclaim_stats()` 返回成功扫描次数、已回收数量和连续无进展次数。长期守卫仍能让队列持续增长。减少扫描次数不等于限制内存。
 
-## 工作原理
+### 区分发布前拒绝与发布后错误
 
-1. **版本**：Cell 维护一个全局单调版本计数器。每次 `store` 都会增加版本。
-2. **读取者**：每个 `LocalReader` 都有一个槽，用于发布它当前正在访问的版本（`active_version`）。
-3. **回收**：当写入者更新值时，旧值连同其所属的版本号一起被加入垃圾队列。
-4. **收集**：写入者扫描所有活跃的读取者槽。它计算当前对任何读取者可见的最小版本。任何严格早于此最小版本的垃圾都可以安全回收。
+`try_update(FnOnce(&T) -> T)` 只调用一次闭包，`try` 不表示业务闭包可返回错误。闭包 panic 时尚未发布；自动回收返回 `BarrierError` 时**已经发布**，只能重试 `try_collect()`。用户析构函数也可能在发布后 panic，打断回收。
 
-## 安全性
+初始版本为 0，空闲槽保留 `usize::MAX`。达到 `usize::MAX - 1` 后继续直接写入，会在发布、执行更新闭包前 panic；32 位环境尤其需要考虑。可先申请一次性写入许可，在拒绝时保留输入：
 
-- `LocalReader` 是 `!Sync` 的，必须保留在使用它的线程上。
-- `PinGuard` 的生命周期绑定到 `LocalReader`，并防止底层数据在持有时被释放。
-- 通过 `PinGuard` 访问数据是安全的，因为写入者保证不会释放任何对活跃读取者可见的版本。
+```rust
+use swmr_cell::{SwmrCell, WriteRejection};
+
+let mut cell = SwmrCell::new(String::new());
+let input = String::from("next");
+match cell.try_reserve_write(256) {
+    Err(WriteRejection::VersionExhausted) => { /* 仍持有 input，换新 cell */ }
+    Err(WriteRejection::BacklogFull) => { /* 仍持有 input，等读者释放后再回收 */ }
+    Ok(permit) => permit.try_store(input).unwrap(), // Portable
+}
+```
+
+许可独占借用写者，检查版本和积压量，不预留分配器内存。若要限制积压，必须**每次写入都申请许可**。限制单位为对象数而非字节；最近两次退休值会保留，持续写入至少要留出三个位置。传 `usize::MAX` 可只检查版本。丢弃未使用的许可不会改变状态。
+
+## 快照与回收
+
+1. 守卫固定对象身份，不禁止载荷的内部可变性。`guard.version()` 是**保护下界**，不是精确的快照编号。版本和指针分别读取；重入 `pin()` 可取得更新指针，但沿用外层的保护版本，`guard.clone()` 则复制原指针。需要精确配对时，把业务编号放在不可变载荷内。重入计数耗尽会在改变状态前 panic。
+2. 单写者先发布指针，再发布版本。读者先登记版本，再执行轻屏障、校验回收界线并获取指针。写者成功执行配对重屏障后才扫描；只回收严格早于最小活跃版本和当前版本饱和减二的安全前缀。扫描后发布的界线不能替代配对屏障。
+3. `LocalReader` 是 `!Sync`，不是线程绑定；当 `T: Send + Sync` 时，未被借用的读者可以移交给另一线程。建议每个工作线程复用一个读者。工厂克隆只复制句柄，读者克隆则注册新槽。注册表达到 64 个槽后，每次注册检查至多四个旧槽；回收扫描也会清理失效槽。空闲时没有后台清理线程。
+4. 关停时先停止注册，等待守卫释放，写者显式回收，再释放写者、工厂和读者。若写者先退出，剩余值的析构由最后一个共享句柄承担。即使只剩空闲工厂，退休队列也会保留。
+
+详见[回收性能对照及取舍](docs/reclamation.md)。
 
 ## 测试
 
-使用 `cargo test --locked` 运行原生测试；使用 `LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests` 运行与 CI 相同的有界模型测试。Loom 只模拟便携后端的栅栏。在支持加速的系统上可设置 `SWMR_REQUIRE_ACCELERATED=1`，让探测失败直接导致原生测试失败，而不是跳过加速用例。
+- 原生：`cargo test --locked`。在支持加速的平台设置 `SWMR_REQUIRE_ACCELERATED=1` 强制验证加速路径。`--features loom` 单独启用及 `--all-features` 仍使用原生实现。
+- 模型：`RUSTFLAGS="--cfg swmr_loom" LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests`。用 `RUSTFLAGS` 把 `--cfg swmr_loom` 传给整个 Rust 依赖图，而不只是当前 crate。仍须启用本 crate 的 `--features loom`，仅传 cfg 会报错。运行模型文档测试时再设 `RUSTDOCFLAGS="--cfg swmr_loom"`。
 
 ## 许可证
 

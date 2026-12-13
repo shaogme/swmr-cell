@@ -1,6 +1,6 @@
 [package]
 name = "swmr-cell"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 authors = ["Shao G. <shaogme@gmail.com>"]
 description = "A thread-safe single-writer multi-reader cell with lockless reads and version-based garbage collection"
@@ -13,11 +13,13 @@ categories = ["concurrency", "data-structures", "memory-management"]
 [dependencies]
 spin = { version = "0.10", optional = true }
 loom = { version = "0.7", optional = true }
-swmr-barrier = "0.2.0"
+swmr-barrier = "0.2.2"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(swmr_loom)'] }
 
 [features]
 default = ["std"]
 std = []
 spin = ["dep:spin"]
-loom = ["dep:loom", "swmr-barrier/loom"]
+loom = ["dep:loom", "std"]
