@@ -1,6 +1,6 @@
 [package]
 name = "swmr-cell"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 authors = ["Shao G. <shaogme@gmail.com>"]
 description = "A thread-safe single-writer multi-reader cell with lockless reads and version-based garbage collection"
