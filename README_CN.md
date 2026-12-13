@@ -236,7 +236,7 @@ match cell.try_reserve_write(256) {
 ## 测试
 
 - 原生：`cargo test --locked`。在支持加速的平台设置 `SWMR_REQUIRE_ACCELERATED=1` 强制验证加速路径。`--features loom` 单独启用及 `--all-features` 仍使用原生实现。
-- 模型：`RUSTFLAGS="--cfg swmr_loom" LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests`。运行模型文档测试时为 `RUSTDOCFLAGS` 同样传入 `--cfg swmr_loom`。只模拟 Portable，不模拟系统加速。原生依赖图中不要另行启用已发布的 swmr-barrier 0.2.0 的 `loom` 特性。
+- 模型：`RUSTFLAGS="--cfg swmr_loom" LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests`。用 `RUSTFLAGS` 把 `--cfg swmr_loom` 传给整个 Rust 依赖图，而不只是当前 crate。仍须启用本 crate 的 `--features loom`，仅传 cfg 会报错。运行模型文档测试时再设 `RUSTDOCFLAGS="--cfg swmr_loom"`。
 
 ## 许可证
 

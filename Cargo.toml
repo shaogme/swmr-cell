@@ -13,12 +13,7 @@ categories = ["concurrency", "data-structures", "memory-management"]
 [dependencies]
 spin = { version = "0.10", optional = true }
 loom = { version = "0.7", optional = true }
-swmr-barrier = "0.2.0"
-
-# A dependency's feature is additive across Cargo's graph. Do not forward
-# swmr-barrier/loom to ordinary builds, even with --all-features.
-[target.'cfg(swmr_loom)'.dependencies]
-swmr-barrier = { version = "0.2.0", features = ["loom"] }
+swmr-barrier = "0.2.2"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(swmr_loom)'] }

@@ -237,7 +237,7 @@ See [reclamation measurements and tradeoffs](docs/reclamation.md).
 ## Testing
 
 - Native: `cargo test --locked`. On supported machines require acceleration with `SWMR_REQUIRE_ACCELERATED=1`. `--features loom` alone and `--all-features` remain native.
-- Model: `RUSTFLAGS="--cfg swmr_loom" LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests`. Set the same `RUSTDOCFLAGS` for modeled doctests. This opt-in models only Portable, not OS barriers. Do not enable the published 0.2.0 barrier's own `loom` feature independently in a native dependency graph.
+- Model: `RUSTFLAGS="--cfg swmr_loom" LOOM_MAX_PERMUTATIONS=20000 cargo test --locked --release --features loom --test loom_tests`. Apply `--cfg swmr_loom` through `RUSTFLAGS` to the entire Rust dependency graph, not just this crate. Keep this crate's `--features loom`; setting the cfg alone is rejected. For modeled doctests, also set `RUSTDOCFLAGS="--cfg swmr_loom"`. This models only Portable, not OS barriers.
 
 ## License
 
